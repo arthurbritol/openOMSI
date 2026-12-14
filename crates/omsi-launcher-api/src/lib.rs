@@ -955,6 +955,30 @@ fn company_join_start(code: String, name: String) -> Answer {
     Ok(json!(job.to_string()))
 }
 
+/// A member's shift: the days (a week's bits, 0: none) between two times of the day.
+fn company_shift(id: String, key: String, days: u8, start: u16, end: u16) -> Answer {
+    core::company::update(|s| s.set_shift(&id, &key, days, start, end)).map_err(err)?;
+    core::company_net::refresh(&id);
+    Ok(json!(true))
+}
+
+/// What this computer's sessions saw of each member of company `id`.
+fn company_history(id: String) -> Answer {
+    let s = core::company::load().map_err(err)?;
+    let list: Vec<Value> = s
+        .visits_of(&id)
+        .iter()
+        .map(|v| json!({ "key": v.key, "sessions": v.sessions, "seconds": v.seconds, "last": v.last }))
+        .collect();
+    Ok(json!(list))
+}
+
+/// A company one is a member of, asked for the owner's newer copy; the job to follow.
+fn company_member_refresh(id: String) -> Answer {
+    let job = core::company_net::member_refresh(&id).map_err(err)?;
+    Ok(json!(job.to_string()))
+}
+
 fn company_join_status(job: String) -> Answer {
     let job = job.parse::<u64>().map_err(err)?;
     core::company_net::join_status(job).map_err(err)
@@ -1514,6 +1538,15 @@ fn answer(cmd: &str, args: &Value, p: &dyn Platform) -> Answer {
         "company_join_start" => {
             company_join_start(arg::<String>(args, "code")?, arg::<String>(args, "name")?)
         }
+        "company_shift" => company_shift(
+            arg::<String>(args, "id")?,
+            arg::<String>(args, "key")?,
+            arg::<u8>(args, "days")?,
+            arg::<u16>(args, "start")?,
+            arg::<u16>(args, "end")?,
+        ),
+        "company_history" => company_history(arg::<String>(args, "id")?),
+        "company_member_refresh" => company_member_refresh(arg::<String>(args, "id")?),
         "company_join_status" => company_join_status(arg::<String>(args, "job")?),
         "company_join_cancel" => company_join_cancel(arg::<String>(args, "job")?),
         "notes_get" => notes_get(),

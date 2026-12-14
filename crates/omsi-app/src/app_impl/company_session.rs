@@ -35,6 +35,8 @@ struct Door {
     waiting: HashMap<u32, Instant>,
     /// The players whose duty was given.
     duty_given: HashSet<u32>,
+    /// Until when each member's time in the session is written down (see `record`).
+    counted: HashMap<u32, Instant>,
 }
 
 struct Member {
@@ -52,6 +54,61 @@ fn load() -> Option<omsi_company::Store> {
     omsi_company::load_from(&companies_path()?)
         .map_err(|e| log::warn!("company: the companies could not be read: {e}"))
         .ok()
+}
+
+/// Writes down what the host saw of its members: (the member's key, came in just now, more
+/// seconds they stayed). It is in the host's own `companies.json`, for the owner to read.
+fn record(company: &str, visits: &[(String, bool, u64)]) {
+    let Some(path) = companies_path().filter(|_| !visits.is_empty()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let done = omsi_company::update_in(&path, |s| {
+        for (key, came, seconds) in visits {
+            s.record_visit(company, key, *came, *seconds, now);
+        }
+        Ok(())
+    });
+    if let Err(e) = done {
+        log::warn!("company: the visits could not be written down: {e}");
+    }
+}
+
+/// What a member is told when they come in: the line, the bus and the shift the owner chose.
+fn welcome(c: &omsi_company::Company, key: &str) -> Option<String> {
+    let m = c.members.iter().find(|m| m.key == key)?;
+    let given = c.given_to(key);
+    let mut parts = Vec::new();
+    if let Some(l) = given.line {
+        parts.push(if l.tour.is_empty() {
+            format!("line {}", l.line)
+        } else {
+            format!("line {} tour {}", l.line, l.tour)
+        });
+    }
+    if let Some(f) = given.bus {
+        let file = f.bus.rsplit('/').next().unwrap_or(&f.bus);
+        parts.push(if f.number.is_empty() {
+            format!("bus {file}")
+        } else {
+            format!("bus {file} #{}", f.number)
+        });
+    }
+    let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let shift = m.assignment.shift_text(&days);
+    if !shift.is_empty() {
+        parts.push(format!("shift {shift}"));
+    }
+    // (a command is one line of at most 160 characters)
+    (!parts.is_empty()).then(|| {
+        format!("{}: {}", c.name, parts.join(", "))
+            .chars()
+            .take(120)
+            .collect()
+    })
 }
 
 impl App {
@@ -95,6 +152,7 @@ impl App {
                         reloaded: Instant::now(),
                         waiting: HashMap::new(),
                         duty_given: HashSet::new(),
+                        counted: HashMap::new(),
                     });
                 }
                 None => log::warn!(
@@ -153,6 +211,16 @@ impl App {
         if door.reloaded.elapsed() >= RELOAD {
             door.reloaded = Instant::now();
             let id = door.gate.company().id.clone();
+            // (the time the members have been here, written down every few seconds)
+            let mut visits = Vec::new();
+            for peer in door.gate.admitted_ids() {
+                if let (Some(a), Some(t)) = (door.gate.admitted(peer), door.counted.get_mut(&peer))
+                {
+                    visits.push((a.key.clone(), false, t.elapsed().as_secs()));
+                    *t = Instant::now();
+                }
+            }
+            record(&id, &visits);
             if let Some(c) = load().and_then(|s| s.get(&id).cloned()) {
                 for gone in door.gate.update(c) {
                     let name = door.gate.company().name.clone();
@@ -172,6 +240,12 @@ impl App {
         let ids: Vec<u32> = door.gate.admitted_ids();
         for id in ids {
             if !here.contains(&id) {
+                if let (Some(a), Some(t)) = (door.gate.admitted(id), door.counted.remove(&id)) {
+                    record(
+                        &door.gate.company().id,
+                        &[(a.key.clone(), false, t.elapsed().as_secs())],
+                    );
+                }
                 door.gate.left(id);
             }
         }
@@ -240,6 +314,11 @@ impl App {
                 Outcome::In(t, a) => {
                     log::info!("company: {} is in", a.name);
                     lan.command(from, &t);
+                    door.counted.insert(from, Instant::now());
+                    record(&door.gate.company().id, &[(a.key.clone(), true, 0)]);
+                    if let Some(text) = welcome(door.gate.company(), &a.key) {
+                        lan.command(from, &format!("notify welcome 12 info {text}"));
+                    }
                 }
             }
             return;
