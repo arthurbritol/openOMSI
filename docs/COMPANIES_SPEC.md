@@ -1,6 +1,17 @@
 # Empresas: especificação técnica (rascunho)
 
-Estado: **fase 1 (empresa local) implementada** em `crates/omsi-company`, `omsi-launcher-api` e `launcher/ui/js/pages/companies.js`; as fases 2 a 4 são proposta. Na fase 1 o dono é o único membro, não há chaves nem assinatura, e o arquivo exportado (`.omsicompany`) não é assinado. Escolha de arquitetura: **opção B** (código fixo + serviço mínimo de endereço).
+Estado: **fases 1 e 2 implementadas** (empresa local e convite) em `crates/omsi-company`, `crates/omsi-launcher-core/src/company_net.rs`, `services/companies` e `launcher/ui/js/pages/companies.js`; as fases 3 e 4 são proposta.
+
+Como a fase 2 ficou, e o que mudou em relação ao desenho abaixo:
+
+- **HTTP com consulta periódica, não WebSocket.** O dono responde a três requisições JSON (`/hello`, `/join`, `/poll`) por um socket local atrás do túnel; quem pede entrada consulta `/poll` a cada 3 s até o dono responder (`join.rs`, `http.rs`).
+- **O dono se prova pelo código, não pelo serviço.** Quem tem o código sabe o código; o serviço só conhece o *hash*. No `/hello` o anfitrião manda uma prova que depende do código e assina com a chave do dono; sem isso o launcher de quem entra não diz uma palavra do jogador. Por isso o serviço **não** devolve a chave pública (o desenho abaixo devolvia).
+- **O serviço verifica a assinatura a cada batida** (o registro e a batida são a mesma chamada, `register.v1`); não há `token`. Um código fica com a primeira chave que o registrou enquanto a entrada vive.
+- **O id da empresa continua sendo o id aleatório da fase 1**; a identidade é a chave pública do dono, que vai assinada na empresa (`owner`). Quando a empresa nunca foi aberta não tem chave nem assinatura.
+- **A chave do dono e o código ficam em `companies.json`** (`secrets`), nunca no que a tela recebe nem no arquivo exportado. O arquivo exportado não leva membros, dono nem assinatura: importar cria uma empresa nova.
+- **Revogação**: a empresa tem `revision`; tirar um membro assina uma revisão nova. Os membros só sabem disso quando pedem de novo com o código (fase 4 sincroniza pela sessão).
+- **Criptografia**: Ed25519 por `ed25519-dalek` (já na árvore por `oop-format`), com o mesmo enquadramento por finalidade do `omsi-net::hostkey`, mas sem reaproveitá-lo (ele amarra a chave a um id de sessão).
+ Escolha de arquitetura: **opção B** (código fixo + serviço mínimo de endereço).
 
 ## 1. Objetivo
 
