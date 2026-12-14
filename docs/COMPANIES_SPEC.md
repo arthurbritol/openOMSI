@@ -227,7 +227,7 @@ Todo texto novo precisa das 29 traduções; o CI já confere isso (`.github/scri
 
 1. **Fase 1: empresa local.** Criar, editar, listar, exportar e importar. Sem rede.
 2. **Fase 2: convite.** Serviço de endereço, abrir/fechar, entrada com aprovação, certificado.
-3. **Fase 3: sessão.** O anfitrião lê a empresa, confere certificados e aplica `duty`, ônibus, skin e número.
+3. **Fase 3: sessão** (implementada em parte). O anfitrião de uma sessão (`--company <id>`) deixa ficar só os membros: o jogador manda `company-hi <empresa> <chave>`, o anfitrião responde `company-ask <número>`, o jogador assina `empresa|assento|número` com a chave de membro em duas linhas `company-sig` e o anfitrião confere contra a lista assinada pelo dono (`omsi_company::gate`, pelos comandos da sessão: o protocolo de rede não muda). Aplica a linha (como um `duty`) e o ônibus (expulsa quem dirige outro). Falta: livery e número forçados, servidor dedicado, e ler a empresa por certificado quando o anfitrião não é o dono nem membro.
 4. **Fase 4: acabamento.** Revogação com `revision_min`, escala por turnos, histórico por membro com `omsi-career`.
 5. **Depois:** papel de gerente que assina mudanças, empresas em vários anfitriões, ranking opcional.
 

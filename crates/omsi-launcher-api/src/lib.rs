@@ -941,6 +941,14 @@ fn company_member_remove(id: String, key: String) -> Answer {
     Ok(json!(removed))
 }
 
+/// What a member of the company is given to drive: a line and a bus of the company (ids;
+/// empty: none). The company is signed again and an open company hands out the new one.
+fn company_assign(id: String, key: String, line: String, bus: String) -> Answer {
+    core::company::update(|s| s.assign(&id, &key, &line, &bus)).map_err(err)?;
+    core::company_net::refresh(&id);
+    Ok(json!(true))
+}
+
 /// Asks a company, by its invitation code, to take this player in; the job to follow.
 fn company_join_start(code: String, name: String) -> Answer {
     let job = core::company_net::join_start(&code, &name).map_err(err)?;
@@ -1497,6 +1505,12 @@ fn answer(cmd: &str, args: &Value, p: &dyn Platform) -> Answer {
         "company_member_remove" => {
             company_member_remove(arg::<String>(args, "id")?, arg::<String>(args, "key")?)
         }
+        "company_assign" => company_assign(
+            arg::<String>(args, "id")?,
+            arg::<String>(args, "key")?,
+            arg::<String>(args, "line")?,
+            arg::<String>(args, "bus")?,
+        ),
         "company_join_start" => {
             company_join_start(arg::<String>(args, "code")?, arg::<String>(args, "name")?)
         }
