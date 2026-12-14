@@ -25,3 +25,6 @@ docker/server/.env
 docker/server/content/
 
 __pycache__/
+
+# A personal copy of the companies service config (see services/companies/README.md)
+services/companies/wrangler.personal.toml
