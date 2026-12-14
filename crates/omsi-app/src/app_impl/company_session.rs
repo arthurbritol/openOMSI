@@ -140,6 +140,7 @@ impl App {
             return;
         };
         if role == omsi_net::Role::Host {
+            let name = company.name.clone();
             match Gate::new(company) {
                 Some(gate) => {
                     log::info!(
@@ -157,7 +158,7 @@ impl App {
                 }
                 None => log::warn!(
                     "company: {} is not signed by its owner (open it once in the launcher): the session is not limited to it",
-                    company.name
+                    name
                 ),
             }
         } else {
