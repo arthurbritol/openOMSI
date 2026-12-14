@@ -1,3 +1,6 @@
 # gitleaks fingerprints that are no secret (commit:file:rule:line).
 # The city map's route cache check, `self.city.route.0 != key || ...`, read as an API key.
 88ab9e2213267f972880464b44a72c780bda01b4:crates/omsi-app/src/navigator/city_map.rs:generic-api-key:536
+# The companies service's test: the PUBLIC key and a signature of a test seed (all 1s), the
+# same vector the Rust tests use. Nothing here is secret.
+82b957009d3b2b6afacc91850bc978903b40f2dd:services/companies/logic.test.mjs:generic-api-key:10
