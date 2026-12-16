@@ -494,6 +494,11 @@ impl App {
                 // (shown and free, and its place steers: the `Plain` hold)
                 if let Some(win) = self.window.as_ref() {
                     let _ = win.set_cursor_grab(winit::window::CursorGrabMode::None);
+                    // (Warp hid the cursor with the clear one on Windows: shown again it
+                    // must be the real one, or the cursor stays invisible - #4912)
+                    if std::mem::take(&mut self.input.mouse_grab.blanked) {
+                        win.set_cursor(super::hover::cursor_icon(self.input.cursor_kind));
+                    }
                     win.set_cursor_visible(true);
                 }
                 self.input.mouse_grab.mode = Some(GrabMode::Plain);
