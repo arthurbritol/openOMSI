@@ -795,7 +795,16 @@ impl PeopleSim {
         // terminals only. A stop with nobody yet takes one shared place anyway, but stands a
         // little beside it, off every taken place by the same 0.4 m the others keep (two
         // people never in one another); with no such spot nearby, nobody waits there.
-        if free.is_empty() && s.taken.iter().all(|t| !*t) {
+        // The stop the player's trip is due at takes as many as it asks for: with only one of
+        // its own, the others standing in front of it were the neighbours' and never got on.
+        let due = self.duty.as_ref().is_some_and(|(trip, next, done)| {
+            !*done
+                && trip
+                    .stops
+                    .get(*next)
+                    .is_some_and(|(id, _, calls)| *calls && *id == stop)
+        });
+        if free.is_empty() && (due || s.taken.iter().all(|t| !*t)) {
             let clear = |q: DVec3| {
                 elsewhere
                     .iter()
@@ -804,7 +813,7 @@ impl PeopleSim {
             let found = (0..s.spots.len()).find_map(|k| {
                 let spot = &s.spots[k];
                 // A seated place's position is its hip, not a walkable floor point.
-                if spot.height != 0.0 {
+                if s.taken[k] || spot.height != 0.0 {
                     return None;
                 }
                 let base = spot.pos;

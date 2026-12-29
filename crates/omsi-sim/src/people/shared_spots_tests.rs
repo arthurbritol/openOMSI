@@ -166,3 +166,49 @@ fn shared_bay_does_not_place_a_passenger_in_a_neighbours_pram() {
     assert!(!h.tight_spot(None, Carry::None, spot));
     assert!(spot.pos.x < 0.5);
 }
+
+fn duty_due_at(h: &mut PeopleSim, stop: i64) {
+    h.duty = Some((
+        Arc::new(DutyTrip {
+            name: "trip".into(),
+            departure: 60.0,
+            terminus: "Elsewhere".into(),
+            public: true,
+            stops: vec![(stop, "Terminal".into(), true)],
+            previous_terminus: None,
+            previous_end: None,
+            next_trip: None,
+        }),
+        0,
+        false,
+    ));
+}
+
+/// The bay the player's trip leaves from fills although the neighbouring bay came first:
+/// otherwise the people standing in front of it wait for the neighbour's line and none of
+/// them gets on.
+#[test]
+fn the_bay_of_the_players_trip_fills_beside_the_neighbours_people() {
+    let mut h = PeopleSim::new(Path::new("/nonexistent"), 200);
+    let places = [
+        DVec3::new(2.0, 0.0, 0.0),
+        DVec3::new(4.0, 0.0, 0.0),
+        DVec3::new(6.0, 0.0, 0.0),
+    ];
+    bay(&mut h, 1, &places);
+    bay(&mut h, 2, &places);
+    for _ in 0..3 {
+        assert!(h.take_spot_with(1, Carry::None, |_, q| Some(q)).is_some());
+    }
+    duty_due_at(&mut h, 2);
+    let mut taken = Vec::new();
+    while let Some(k) = h.take_spot_with(2, Carry::None, |_, q| Some(q)) {
+        taken.push(h.stops[&2].spots[k].pos);
+    }
+    assert_eq!(taken.len(), 3, "one for each of its places");
+    for a in &taken {
+        for b in &h.stops[&1].spots {
+            assert!((*a - b.pos).truncate().length() >= 0.4);
+        }
+    }
+}
