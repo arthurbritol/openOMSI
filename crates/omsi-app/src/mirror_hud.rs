@@ -170,6 +170,20 @@ impl MirrorHud {
         }
     }
 
+    /// Each panel mirror and its panel's larger side in pixels (the footprint its
+    /// picture is sized by, see `render_mirrors`), into `out`.
+    pub fn sizes_into(&self, w: f32, h: f32, out: &mut Vec<(usize, f32)>) {
+        out.clear();
+        for p in self.panels.iter().filter(|q| self.shows(q)) {
+            let r = Self::rect(p, w, h);
+            let m = (r[2] - r[0]).abs().max((r[3] - r[1]).abs());
+            match out.iter_mut().find(|e| e.0 == p.cam) {
+                Some(e) => e.1 = e.1.max(m),
+                None => out.push((p.cam, m)),
+            }
+        }
+    }
+
     /// The glass shapes the world has found in the bus's model.
     /// (copied into the panels' own lists, which keep their room: this comes every frame)
     pub fn set_aspects(&mut self, a: &[f32]) {
@@ -178,9 +192,20 @@ impl MirrorHud {
     }
 
     /// The glasses the world has found in the bus's model.
-    pub fn set_glass(&mut self, g: &[Option<MirrorGlass>]) {
+    pub fn set_glass(&mut self, g: &[Vec<MirrorGlass>]) {
         self.glass.clear();
-        self.glass.extend_from_slice(g);
+        // a panel's turn only needs the glass's direction; of a mirror's candidates the
+        // largest picture's is as good as the shown variant's here
+        self.glass.extend(g.iter().map(|cands| {
+            cands
+                .iter()
+                .max_by(|a, b| {
+                    a.uv_area
+                        .partial_cmp(&b.uv_area)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .cloned()
+        }));
     }
 
     /// Width / height a mirror's panel starts with, and whether it sits on the right.
@@ -246,7 +271,8 @@ impl MirrorHud {
             );
             self.turns.clear();
             self.turns.extend(self.glass.iter().map(|g| {
-                g.map(|g| Turn::of(eye, g.centre, g.du, g.dv))
+                g.as_ref()
+                    .map(|g| Turn::of(eye, g.centre, g.du, g.dv))
                     .unwrap_or_default()
             }));
         }
@@ -768,6 +794,7 @@ fn file() -> Option<std::path::PathBuf> {
 
 /// `<bus path>|on=1` and `<bus path>|panel=cam,x,y,h,aspect` lines.
 fn load(bus: &str) -> Option<(bool, Vec<Panel>)> {
+    omsi_cfg::writes_done();
     let text = std::fs::read_to_string(file()?).ok()?;
     let key = bus.to_ascii_lowercase();
     let mut enabled = None;
@@ -807,29 +834,34 @@ fn load(bus: &str) -> Option<(bool, Vec<Panel>)> {
 
 fn store(key: &str, layout: Option<(bool, &[Panel])>) {
     let Some(p) = file() else { return };
-    let text = std::fs::read_to_string(&p).unwrap_or_default();
-    let mut lines: Vec<String> = text
-        .lines()
-        .filter(|l| {
-            l.rsplit_once('=')
-                .and_then(|(k, _)| k.rsplit_once('|'))
-                .is_none_or(|(f, _)| f.trim().to_ascii_lowercase() != key)
-        })
-        .map(str::to_string)
-        .collect();
-    if let Some((enabled, panels)) = layout {
-        lines.push(format!("{key}|on={}", enabled as u8));
-        for q in panels {
-            lines.push(format!(
-                "{key}|panel={},{:.4},{:.4},{:.4},{:.3}",
-                q.cam, q.x, q.y, q.h, q.aspect
-            ));
+    let (key, layout) = (key.to_string(), layout.map(|(on, q)| (on, q.to_vec())));
+    omsi_cfg::write_later(move || {
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|l| {
+                l.rsplit_once('=')
+                    .and_then(|(k, _)| k.rsplit_once('|'))
+                    .is_none_or(|(f, _)| f.trim().to_ascii_lowercase() != key)
+            })
+            .map(str::to_string)
+            .collect();
+        if let Some((enabled, panels)) = layout {
+            lines.push(format!("{key}|on={}", enabled as u8));
+            for q in panels {
+                lines.push(format!(
+                    "{key}|panel={},{:.4},{:.4},{:.4},{:.3}",
+                    q.cam, q.x, q.y, q.h, q.aspect
+                ));
+            }
         }
-    }
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let _ = std::fs::write(&p, lines.join("\n") + "\n");
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Err(e) = omsi_cfg::write_whole(&p, (lines.join("\n") + "\n").as_bytes()) {
+            log::warn!("mirror pictures not saved to {}: {e}", p.display());
+        }
+    });
 }
 
 #[cfg(test)]
@@ -877,6 +909,13 @@ mod tests {
         assert_eq!(cams, [0]);
         m.follow_blinkers(Some(2));
         assert_eq!(shown(&m), [false, true, false], "right");
+        let mut sizes = Vec::new();
+        m.sizes_into(100.0, 100.0, &mut sizes);
+        assert_eq!(
+            sizes.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [1],
+            "only the shown panel sizes its mirror"
+        );
         m.follow_blinkers(Some(3));
         assert_eq!(shown(&m), [true, true, true], "hazard lights");
         m.follow_blinkers(Some(0));

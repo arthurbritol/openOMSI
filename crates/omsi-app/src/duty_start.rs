@@ -108,7 +108,14 @@ pub(crate) fn place_on_duty(args: &mut Args) {
     // the trip: the one the bus could start in time from the nearest entry (from the one
     // chosen by hand), trying the trips from the one under way on
     let first_k = duty.start_trip(now);
-    for k in first_k..duty.trips.len().min(first_k + 3) {
+    // A longer preparation may place the bus during the preceding trip.
+    // If no entry fits the chosen trip, leave it to the timetable, not a later trip.
+    let candidates = if args.keep_time && args.trip.is_some() && args.whole_tour {
+        1
+    } else {
+        3
+    };
+    for k in first_k..duty.trips.len().min(first_k + candidates) {
         let trip = duty.trips[k].clone();
         let route = sch.trip_route_in(&net, &trip.name);
         if route.is_empty() {
@@ -255,20 +262,55 @@ fn entry_distance(
     omsi_sim::traffic::way::duty_entry_distance(net, from, heading, targets, stop_s)
 }
 
-/// Adjust the new session's cabin once after script initialization, on any trip.
+/// Adjust the new session's cabin, coolant and air once after script initialization, on any
+/// trip (#3452): an on-foot start defers it until its first placed bus loads.
 pub(crate) fn set_starting_cabin_temperature(args: &Args, vehicle: &mut omsi_sim::VehicleInstance) {
-    if use_comfortable_cabin(args) {
+    if starting_state(args).is_some() {
         if args.on_foot {
             args.pending_cabin_temperature
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
-            vehicle.set_cabin_temperature(22.0);
+            apply_starting_state(args, vehicle);
         }
     }
 }
 
+/// What a new drive starts with: the cabin's and the coolant's temperature (°C) and the air
+/// pressure (bar), each where one was chosen; none for a saved situation, which keeps its own.
+pub(crate) fn starting_state(args: &Args) -> Option<(Option<f32>, Option<f32>, Option<f32>)> {
+    if args.is_resuming() {
+        return None;
+    }
+    let cabin = args
+        .start_cabin_temp
+        .or(args.comfortable_cabin_on_start.then_some(22.0));
+    let state = (cabin, args.start_coolant_temp, args.start_air_bar);
+    (state != (None, None, None)).then_some(state)
+}
+
+/// Put the chosen starting values into the bus (see [`starting_state`]).
+pub(crate) fn apply_starting_state(args: &Args, vehicle: &mut omsi_sim::VehicleInstance) {
+    let Some((cabin, coolant, air)) = starting_state(args) else {
+        return;
+    };
+    if let Some(t) = cabin {
+        vehicle.set_cabin_temperature(t);
+    }
+    if let Some(t) = coolant
+        && !vehicle.set_coolant_temperature(t)
+    {
+        log::info!("start: the bus has no coolant temperature to set");
+    }
+    if let Some(bar) = air
+        && !vehicle.set_air_pressure_bar(bar)
+    {
+        log::info!("start: the bus has no air system to fill");
+    }
+}
+
+#[cfg(test)]
 fn use_comfortable_cabin(args: &Args) -> bool {
-    args.comfortable_cabin_on_start && !args.is_resuming()
+    starting_state(args).is_some_and(|s| s.0 == Some(22.0))
 }
 
 #[cfg(test)]
@@ -291,6 +333,30 @@ mod cabin_temperature_tests {
         args.comfortable_cabin_on_start = true;
         args.situation = Some("saved.osn".into());
         assert!(!use_comfortable_cabin(&args));
+    }
+
+    #[test]
+    fn chosen_start_values_go_before_the_comfortable_cabin() {
+        let args = Args::parse_from([
+            "openomsi",
+            "--comfortable-cabin-on-start",
+            "--start-cabin-temp",
+            "-5",
+            "--start-coolant-temp",
+            "85",
+            "--start-air-bar",
+            "8.5",
+        ]);
+        assert_eq!(
+            starting_state(&args),
+            Some((Some(-5.0), Some(85.0), Some(8.5)))
+        );
+        let args = Args::parse_from(["openomsi", "--start-air-bar", "3"]);
+        assert_eq!(starting_state(&args), Some((None, None, Some(3.0))));
+        assert_eq!(starting_state(&Args::parse_from(["openomsi"])), None);
+        let mut args = Args::parse_from(["openomsi", "--start-coolant-temp", "85"]);
+        args.situation = Some("saved.osn".into());
+        assert_eq!(starting_state(&args), None);
     }
 }
 

@@ -47,6 +47,7 @@ async function launcher(settings, storage = new Map(), systemLight = false) {
   return {
     data: data.namespace, state: store.namespace.S, patches, storage,
     theme: () => context.document.documentElement.dataset.theme,
+    skin: () => context.document.documentElement.dataset.skin,
     persisted: () => ({ ...persisted }),
   };
 }
@@ -115,4 +116,48 @@ test('an explicit launcher theme change persists across restart', async () => {
   await after.data.boot();
   assert.equal(after.theme(), 'light');
   assert.deepEqual(after.patches, []);
+});
+
+test('openOMSI V2 is a look of its own: the game stores dark or light and the look survives restart', async () => {
+  for (const theme of ['dark', 'light']) {
+    const storage = new Map([['theme', theme], ['skin', 'v2']]);
+    for (let restart = 0; restart < 2; restart++) {
+      const app = await launcher({ ui_theme: theme }, storage);
+      await app.data.boot();
+      assert.equal(app.theme(), theme);
+      assert.equal(app.skin(), 'v2');
+      await app.data.reloadSettings();
+      assert.equal(app.skin(), 'v2');
+      assert.deepEqual(app.patches, [], 'V2 must not write a theme of its own to the game');
+    }
+  }
+});
+
+test('either look follows the game when it switched to light', async () => {
+  for (const skin of ['v2', 'default']) {
+    const storage = new Map([['theme', 'dark'], ['skin', skin]]);
+    const app = await launcher({ ui_theme: 'light' }, storage);
+    await app.data.boot();
+    assert.equal(app.theme(), 'light');
+    assert.equal(app.skin(), skin);
+    assert.deepEqual(app.patches, []);
+  }
+});
+
+test('openOMSI V2 is the look when none was chosen, and in place of an unknown one', async () => {
+  for (const skin of [undefined, 'neon']) {
+    const storage = new Map(skin ? [['theme', 'dark'], ['skin', skin]] : []);
+    const app = await launcher({ ui_theme: 'dark' }, storage);
+    await app.data.boot();
+    assert.equal(app.skin(), 'v2');
+    assert.equal(app.theme(), 'dark');
+    assert.deepEqual(app.patches, []);
+  }
+});
+
+test('a player who chose the look before V2 keeps it', async () => {
+  const storage = new Map([['theme', 'dark'], ['skin', 'default']]);
+  const app = await launcher({ ui_theme: 'dark' }, storage);
+  await app.data.boot();
+  assert.equal(app.skin(), 'default');
 });

@@ -2,7 +2,7 @@ use super::*;
 
 /// The settings a graphics profile holds: what the Graphics tab shows, except the machine's
 /// own (fullscreen, graphics API).
-pub const GRAPHICS_PROFILE_KEYS: [&str; 59] = [
+pub const GRAPHICS_PROFILE_KEYS: [&str; 68] = [
     "graphics",
     "msaa",
     "render_scale",
@@ -15,6 +15,7 @@ pub const GRAPHICS_PROFILE_KEYS: [&str; 59] = [
     "anisotropy",
     "shadow_size",
     "ssao",
+    "ssao_cheap",
     "shadows",
     "shadow_casters",
     "shadow_distance",
@@ -23,6 +24,10 @@ pub const GRAPHICS_PROFILE_KEYS: [&str; 59] = [
     "night_brightness",
     "nightmap_glow",
     "brightness",
+    "colour_grade",
+    "colour_saturation",
+    "colour_contrast",
+    "tone_mapping",
     "led_glow",
     "led_mips",
     "shadow_blobs",
@@ -41,6 +46,8 @@ pub const GRAPHICS_PROFILE_KEYS: [&str; 59] = [
     "rain_lights",
     "window_frost",
     "detailed_trees",
+    "sun_glow",
+    "enhanced_sky",
     "road_snow",
     "procedural_dirt",
     "ray_tracing",
@@ -51,9 +58,11 @@ pub const GRAPHICS_PROFILE_KEYS: [&str; 59] = [
     "volumetric_fog",
     "vsync",
     "max_fps",
+    "min_fps",
     "view_distance",
     "max_obj_dist",
     "min_obj_size",
+    "object_complexity",
     "mirror_size",
     "mirror_refresh",
     "mirror_quality",

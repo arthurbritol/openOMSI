@@ -6,7 +6,7 @@ use super::*;
 crate::app::stage_ctx!(
     /// The lighting stage's part of the game.
     LightingCx {
-        reads: [net, world, clock],
+        reads: [net, world, clock, view],
         writes: [weather, player]
     }
 );
@@ -153,7 +153,7 @@ impl App {
             }
             // the photo mode's pictures (the window shows the developed photo)
             if self.photo.is_some() {
-                self.photo_render(lighting);
+                self.photo_render_own_size(lighting);
             }
             // Driving motion blur follows the player bus's own speed, not the weather's.
             // Set after the photo and screenshot renders, so those stay unchanged.
@@ -175,13 +175,38 @@ impl App {
             if let Some(r) = self.renderer.as_mut() {
                 r.set_driving_motion_blur(blur_amount);
             }
+            let limit = self.frame_limit();
+            let period = self.present_period(limit);
+            // The mirrors only draw to their own textures. When the GPU
+            // falls behind, submit them before waiting for the window so
+            // their CPU work overlaps the previous frame's GPU work.
+            let early = period.is_some()
+                && self.perf.short_on_time()
+                && self.photo.is_none()
+                && self
+                    .perf
+                    .frame_deadline
+                    .is_some_and(|(_, p)| Some(p) == period);
+            if early {
+                self.frame_mirrors(time.raw_dt, lighting);
+            }
             let (frame, view, shown_nothing) = self.frame_acquire(&mut reconfigure);
             let presented = frame.is_some();
             match view {
-                Some(view) => self.frame_draw(time.raw_dt, lighting, vr_nav_display, frame, view),
-                None => self.frame_hidden(time.now),
+                Some(view) => self.frame_draw(
+                    (!early).then_some(time.raw_dt),
+                    lighting,
+                    vr_nav_display,
+                    frame,
+                    view,
+                    period.filter(|_| presented),
+                ),
+                None => {
+                    self.perf.present_at = None;
+                    self.frame_hidden(time.now);
+                }
             }
-            self.frame_pace(time.now, shown_nothing, presented);
+            self.frame_pace(time.now, shown_nothing, presented, limit);
             // (what the sim thread stepped meanwhile is back before the frame is counted or
             // the session finished, see `sim_thread`)
             self.join_sim_thread();
@@ -269,7 +294,7 @@ impl App {
                         crate::platform::to_gallery(&path);
                         if cfg!(target_os = "android") {
                             self.service_msg = Some((
-                                omsi_ui::tr("Screenshot saved to the gallery").into_owned(),
+                                omsi_ui::i18n::tr_fill("Screenshot saved to the gallery", &[]),
                                 4.0,
                             ));
                         }
@@ -374,15 +399,34 @@ impl App {
         (frame, view, shown_nothing)
     }
 
+    fn present_period(&self, limit: u32) -> Option<std::time::Duration> {
+        let s = self.gfx.surface.as_ref()?;
+        let r = self.renderer.as_ref()?;
+        (cfg!(windows)
+            && !self.vr_active()
+            && !self.settings.vsync
+            && (1..1000).contains(&limit)
+            && s.frame_generation_kind().is_none()
+            && matches!(
+                s.config.present_mode,
+                wgpu::PresentMode::AutoNoVsync
+                    | wgpu::PresentMode::Immediate
+                    | wgpu::PresentMode::Mailbox
+            )
+            && r.device.adapter_info().backend == wgpu::Backend::Vulkan)
+            .then(|| std::time::Duration::from_secs_f64(1.0 / limit as f64))
+    }
+
     /// The mirrors, the headset's picture, the mirror panels, the window's picture and the
     /// on-screen controls, and the picture shown.
     fn frame_draw(
         &mut self,
-        raw_dt: f32,
+        mirror_dt: Option<f32>,
         lighting: &omsi_render::Lighting,
         vr_nav_display: Option<crate::vr_navigator::Display>,
         frame: Option<omsi_render::WindowFrame>,
         view: wgpu::TextureView,
+        period: Option<std::time::Duration>,
     ) {
         #[cfg(not(windows))]
         let _ = vr_nav_display;
@@ -392,8 +436,13 @@ impl App {
         // left out and the panel had no photo in it - the window flashed black)
         let photo = self.photo.is_some() && self.shell.opaque;
         let clean = self.clean_screen_shown();
-        if !photo {
-            self.frame_mirrors(raw_dt, lighting);
+        #[cfg(windows)]
+        let panels_mouse = self.vr_panels_mouse();
+        // (the developer tools stay on the monitor)
+        #[cfg(windows)]
+        let shell_screens = self.shell_takes_mouse();
+        if let Some(dt) = mirror_dt.filter(|_| !photo) {
+            self.frame_mirrors(dt, lighting);
         }
         let (Some(s), Some(r), Some(scene), Some(cam), Some(win)) = (
             self.gfx.surface.as_ref(),
@@ -409,13 +458,35 @@ impl App {
         let mut mirrored = false;
         #[cfg(not(windows))]
         let mirrored = false;
+        // (the trip's report, a question, the photo mode's panel: in the headset, not on the window)
+        #[cfg(windows)]
+        let mut shell_panel = false;
+        #[cfg(not(windows))]
+        let shell_panel = false;
         #[cfg(windows)]
         if let Some(vr) = self.xr.vr.as_mut() {
-            let menu_range = self
-                .ui
-                .as_ref()
-                .map(|u| u.menu_overlay_range.clone())
-                .unwrap_or(0..0);
+            let size = (s.config.width, s.config.height);
+            let navigator = self.menus.navigator.as_ref().and_then(|n| n.panel_overlay);
+            if let Some(panel) = self.shell.headset_panel(r, scene, size, shell_screens) {
+                shell_panel = true;
+                scene
+                    .overlays
+                    .push((panel, [0.0, 0.0, size.0 as f32, size.1 as f32]));
+            }
+            let (menu, own) = self.ui.as_ref().map_or((0..0, [None; 3]), |u| {
+                (
+                    u.menu_overlay_range.clone(),
+                    [u.vr_cursor_overlay, u.vr_tooltip_overlay, navigator],
+                )
+            });
+            let menu_open = !menu.is_empty();
+            // (the photo is as wide as the window: all of it is made to fit an eye's view)
+            let panels_scale = if self.photo.is_some() {
+                crate::settings::headset_viewport(size)[2] / size.0 as f32
+            } else {
+                1.0
+            };
+            let panels = crate::ui::headset_panels(scene.overlays.len(), menu, own);
             let cursor_overlay = self
                 .ui
                 .as_ref()
@@ -432,8 +503,11 @@ impl App {
                 cam,
                 &lighting,
                 &view,
-                (s.config.width, s.config.height),
-                menu_range,
+                size,
+                &panels,
+                panels_scale,
+                menu_open,
+                panels_mouse,
                 cursor_overlay,
                 tooltip_overlay,
                 self.input.cursor,
@@ -442,13 +516,7 @@ impl App {
                     .map(|p| (p.vehicle.position, p.vehicle.body_rotation())),
                 vr_nav_display
                     .filter(|d| d.placement.enabled)
-                    .and_then(|d| {
-                        self.menus
-                            .navigator
-                            .as_ref()
-                            .and_then(|n| n.panel_overlay)
-                            .map(|index| (index, d))
-                    }),
+                    .and_then(|d| navigator.map(|index| (index, d))),
                 self.player.as_ref().map(|p| p.uid),
                 self.settings.vr_head_smoothing_ms,
                 !self.input.mouse_drive,
@@ -458,8 +526,16 @@ impl App {
                 Err(e) => {
                     log::error!("OpenXR rendering stopped: {e:#}");
                     self.xr.vr = None;
+                    self.service_msg = Some((format!("OpenXR: {e:#}"), 15.0));
                 }
             }
+            if shell_panel {
+                scene.overlays.pop();
+            }
+        } else {
+            let size = (s.config.width, s.config.height);
+            self.shell.headset_panel(r, scene, size, false);
+            r.drop_xr_ui(scene);
         }
         // The separate glow belongs to the window's own picture only. The mirrors, the headset
         // and any pictures taken this frame were drawn with the frame's `main_view` flag off.
@@ -501,7 +577,9 @@ impl App {
             None => self.shell.glass_closed(),
         }
         // the pause menu and the photo mode's panel
-        self.shell.render(r, &view, s.config.width, s.config.height);
+        if !(mirrored && shell_panel) {
+            self.shell.render(r, &view, s.config.width, s.config.height);
+        }
         // the on-screen controls over the picture (a phone)
         if !clean {
             self.input
@@ -520,6 +598,38 @@ impl App {
                 crate::profile_keys::ProfKey::Gpu,
                 __t.elapsed().as_secs_f64(),
             );
+        }
+        // Even frame starts can still give a long/short pair on screen (a
+        // mirror draw, then none). Space the finished pictures using the
+        // limiter's idle time. Leave synced and generated frames alone.
+        let previous = self.perf.present_at.take();
+        if let Some(period) = period {
+            let submitted = Instant::now();
+            let at = present_target(
+                previous.filter(|_| !self.perf.short_on_time()),
+                self.perf.frame_deadline,
+                submitted,
+                period,
+                |timeout| {
+                    let start = Instant::now();
+                    let ready = gpu_ready_by(&r.device, submitted + timeout);
+                    let end = Instant::now();
+                    self.perf.profile.add(
+                        crate::profile_keys::ProfKey::Gpu,
+                        (end - start).as_secs_f64(),
+                    );
+                    ready
+                },
+            );
+            self.perf.present_at = Some(at);
+            let ready = Instant::now();
+            if at > ready {
+                wait_until(at);
+                self.perf.profile.add(
+                    crate::profile_keys::ProfKey::Limiter,
+                    ready.elapsed().as_secs_f64(),
+                );
+            }
         }
         let __t = Instant::now();
         match frame {
@@ -540,8 +650,33 @@ impl App {
         );
     }
 
+    /// How fast the mirrors may be redrawn in turns: uncapped in VR and in
+    /// `every` mode (and whenever the every-frame HUD panels are up), off when
+    /// no mirrors are shown, else the refresh setting's rate.
+    fn mirror_hz(
+        vr_active: bool,
+        mirrors_shown: bool,
+        refresh: &str,
+        hud_every: bool,
+    ) -> Option<f32> {
+        if vr_active {
+            None
+        } else if !mirrors_shown {
+            Some(0.0)
+        } else if refresh == "every" || hud_every {
+            None
+        } else if refresh == "full" {
+            Some(MIRROR_MAX_HZ_FULL)
+        } else {
+            Some(MIRROR_MAX_HZ_ECO)
+        }
+    }
+
     /// The bus's mirrors redrawn, in turn, within their budget.
     fn frame_mirrors(&mut self, raw_dt: f32, lighting: &omsi_render::Lighting) {
+        // the performance line counts this frame's mirror pictures, panel draws
+        // included; every redraw path below adds to it
+        self.gfx.mirrors_drawn = 0;
         let (Some(s), Some(r), Some(scene), Some(cam)) = (
             self.gfx.surface.as_ref(),
             self.renderer.as_mut(),
@@ -580,19 +715,12 @@ impl App {
                     .player
                     .as_ref()
                     .is_some_and(|p| (p.vehicle.position - cam.position).length() < 12.0));
-        self.gfx.sim_view.people.mirror_hz = if vr_active {
-            None
-        } else if !mirrors_shown {
-            Some(0.0)
-        } else if self.settings.mirror_refresh == "every"
-            || (self.settings.mirror_hud_every_frame && self.gfx.mirror_hud.active())
-        {
-            None
-        } else if self.settings.mirror_refresh == "full" {
-            Some(MIRROR_MAX_HZ_FULL)
-        } else {
-            Some(MIRROR_MAX_HZ_ECO)
-        };
+        self.gfx.sim_view.people.mirror_hz = Self::mirror_hz(
+            vr_active,
+            mirrors_shown,
+            &self.settings.mirror_refresh,
+            self.settings.mirror_hud_every_frame && self.gfx.mirror_hud.active(),
+        );
         // With `mirror_hud_every_frame` the mirror panels in the cab (Ctrl+M) are drawn every
         // frame, whatever the refresh setting, seen in the glass or not: a driving aid on the
         // screen, not a small picture far off. The other mirrors take their turns below without
@@ -614,15 +742,27 @@ impl App {
             lighting,
         );
         let every_frame = self.settings.mirror_hud_every_frame;
-        let (skip, on_screen): (&[usize], &[usize]) = if every_frame {
+        let mut panel_px: Vec<(usize, f32)> = Vec::new();
+        if !panel_cams.is_empty() {
+            self.gfx.mirror_hud.sizes_into(
+                s.config.width as f32,
+                s.config.height.max(1) as f32,
+                &mut panel_px,
+            );
+        }
+        let (skip, on_screen): (&[usize], &[(usize, f32)]) = if every_frame {
             (&panel_cams, &[])
         } else {
-            (&[], &panel_cams)
+            (&[], &panel_px)
         };
         if every_frame && !panel_cams.is_empty() {
             if let (Some(w), Some(p)) = (self.world.as_ref(), self.player.as_ref()) {
-                let view = (*cam, s.config.width as f32 / s.config.height.max(1) as f32);
-                render_mirrors(
+                let view = (
+                    *cam,
+                    s.config.width as f32 / s.config.height.max(1) as f32,
+                    (s.config.width, s.config.height),
+                );
+                let panel_redraw = render_mirrors(
                     r,
                     scene,
                     w,
@@ -630,24 +770,28 @@ impl App {
                     lighting,
                     MirrorPick::Only(&panel_cams),
                     Some(view),
-                    &[],
+                    &panel_px,
                 );
+                self.gfx.mirrors_drawn += panel_redraw.drawn;
             }
         }
         if self.settings.mirror_size == 0 {
             self.gfx.mirror_budget = 0.0;
             self.gfx.mirrors_seen = 0;
-            self.gfx.mirror_debt = 0;
+            self.gfx.mirrors_drawn = 0;
         } else if self.settings.mirror_refresh == "every" && !vr_active {
             // every mirror in the picture every frame: the street goes by in them as smoothly
             // as through the windscreen (in turns, each picture was a step behind, and the
             // steps grew with the speed - the mirrors seemed to shake)
             self.gfx.mirror_budget = 0.0;
-            self.gfx.mirror_debt = 0;
             let mirror_view = if self.settings.triple.enabled {
                 None
             } else {
-                Some((*cam, s.config.width as f32 / s.config.height.max(1) as f32))
+                Some((
+                    *cam,
+                    s.config.width as f32 / s.config.height.max(1) as f32,
+                    (s.config.width, s.config.height),
+                ))
             };
             let near = self
                 .player
@@ -666,11 +810,12 @@ impl App {
                         on_screen,
                     );
                     self.gfx.mirrors_seen = redraw.seen;
+                    self.gfx.mirrors_planned = redraw.planned;
+                    self.gfx.mirrors_drawn += redraw.drawn;
                 }
             }
         } else if self.settings.mirror_refresh == "off" {
             self.gfx.mirror_budget = 0.0;
-            self.gfx.mirror_debt = 0;
             if let (Some(w), Some(p)) = (self.world.as_ref(), self.player.as_ref()) {
                 let since = match &self.gfx.frozen_mirrors {
                     Some(m) if m.bus == p.uid => m.since,
@@ -693,6 +838,8 @@ impl App {
                         on_screen,
                     );
                     self.gfx.mirrors_seen = redraw.seen;
+                    self.gfx.mirrors_planned = redraw.planned;
+                    self.gfx.mirrors_drawn += redraw.drawn;
                 }
                 self.gfx.frozen_mirrors = Some(FrozenMirrors {
                     bus: p.uid,
@@ -719,9 +866,12 @@ impl App {
                     } else {
                         MIRROR_MAX_HZ_ECO
                     };
-                    MIRROR_RATE
-                        .max(mirrors as f32 * MIRROR_MIN_HZ)
-                        .min(max_hz * self.gfx.mirrors_seen.max(1) as f32)
+                    crate::camera_util::mirror_pictures_rate(
+                        self.gfx.mirrors_seen,
+                        self.gfx.mirrors_planned,
+                        MIRROR_RATE,
+                        max_hz,
+                    )
                 }
             };
             // The desktop camera does not follow the headset. Culling by
@@ -733,7 +883,11 @@ impl App {
             let mirror_view = if vr_active || self.settings.triple.enabled {
                 None
             } else {
-                Some((*cam, s.config.width as f32 / s.config.height.max(1) as f32))
+                Some((
+                    *cam,
+                    s.config.width as f32 / s.config.height.max(1) as f32,
+                    (s.config.width, s.config.height),
+                ))
             };
             // (in the cab, and from outside too while the bus is near: its
             // mirrors are seen from the pavement and stood frozen)
@@ -760,11 +914,9 @@ impl App {
                     self.gfx.mirrors_seen.clamp(1, 2),
                 )
             };
-            if vr_active && draw_limit > 0 && draw_limit == mirrors {
-                // Prepare the cameras and textures only once when all
-                // mirrors are due, including the Every frame mode.
+            if vr_active && rate < 0.0 && draw_limit > 0 {
+                // Every frame is an explicit opt-out from the redraw budget.
                 if let (Some(w), Some(p)) = (self.world.as_ref(), self.player.as_ref()) {
-                    self.gfx.mirror_turn = self.gfx.mirror_turn.wrapping_add(draw_limit);
                     let redraw = render_mirrors(
                         r,
                         scene,
@@ -776,41 +928,43 @@ impl App {
                         on_screen,
                     );
                     self.gfx.mirrors_seen = redraw.seen;
-                    self.gfx.mirror_debt = 0;
+                    self.gfx.mirrors_planned = redraw.planned;
+                    self.gfx.mirrors_drawn += redraw.drawn;
                 }
-            } else {
-                // A mirror showing others takes their pictures with it. Charge every picture
-                // to the redraw budget: a mirror drawn for another must not also take a turn,
-                // or it refreshes faster than the setting allows (#4341).
-                let allowance = draw_limit.saturating_sub(self.gfx.mirror_debt);
-                let mut drawn = 0;
-                while (self.cam.in_cab || near) && drawn < allowance {
-                    let (Some(w), Some(p)) = (self.world.as_ref(), self.player.as_ref()) else {
-                        break;
-                    };
-                    self.gfx.mirror_turn = self.gfx.mirror_turn.wrapping_add(1);
+            } else if draw_limit > 0 && (self.cam.in_cab || near) {
+                if let (Some(w), Some(p)) = (self.world.as_ref(), self.player.as_ref()) {
                     let redraw = render_mirrors(
                         r,
                         scene,
                         w,
                         p,
                         lighting,
-                        MirrorPick::Turn(self.gfx.mirror_turn, skip),
+                        MirrorPick::Turns {
+                            budget: draw_limit,
+                            skip,
+                        },
                         mirror_view,
                         on_screen,
                     );
                     self.gfx.mirrors_seen = redraw.seen;
-                    drawn += redraw.drawn.max(1);
+                    self.gfx.mirrors_planned = redraw.planned;
+                    self.gfx.mirrors_drawn += redraw.drawn;
                 }
-                self.gfx.mirror_debt = self
-                    .gfx
-                    .mirror_debt
-                    .saturating_add(drawn)
-                    .saturating_sub(draw_limit)
-                    .min(128);
             }
         }
         self.gfx.mirror_panel_cams = panel_cams;
+        if let Some(hub) = self.integrations.plugins.as_ref().map(|p| &p.hub) {
+            let bus = self.player.as_ref().map(|p| &p.vehicle);
+            let cameras = &mut self.gfx.plugin_drawn.cameras;
+            cameras.draw(
+                &hub.visuals.borrow(),
+                &self.gfx.plugin_meshes,
+                bus,
+                lighting,
+                r,
+                scene,
+            );
+        }
         self.perf.profile.add(
             crate::profile_keys::ProfKey::Mirrors,
             __t.elapsed().as_secs_f64(),
@@ -842,33 +996,25 @@ impl App {
 
     /// The frame rate's limit: the rest of the frame's time slept. `presented`: the frame
     /// went to the window's surface (with V-sync its present already waits for the screen).
-    fn frame_pace(&mut self, now: Instant, shown_nothing: bool, presented: bool) {
-        // max_fps (the original's [maxFPS]; OMSI_MAX_FPS for a test): the rest of
-        // the frame's time is slept, not spun, so a limit gives the CPU back
-        // (and keeps a laptop cool enough not to slow itself down)
-        let max_fps = if self.optimiser_holds_frame_rate() {
-            1000
-        } else {
-            omsi_cfg::flags::OMSI_MAX_FPS
-                .parse::<u32>()
-                .unwrap_or(self.settings.max_fps)
-        };
+    fn frame_pace(&mut self, now: Instant, shown_nothing: bool, presented: bool, max_fps: u32) {
         let asked = max_fps;
-        // (a chip at its smallest render scale still short of the limit: the screen at its
-        // fastest, a late frame shows one short refresh later)
+        // (a chip short of the limit: the screen at its fastest, a late frame shows one short
+        // refresh later - an iPad at 15 ms a frame showed every 15th for 33 ms at 60 Hz)
         crate::platform::screen_rate(
             if asked >= 1000 { 0 } else { asked },
-            self.perf.governor_low > 0,
+            self.perf.governor_low > 0 || self.perf.under_limit >= 2,
         );
+        let mut screen_hz = None;
         // 0 = the screen's refresh rate: frames the screen never shows only heat the
         // machine (with V-sync off and no limit an M4 drew 300 frames a second in the
         // depot and ran hot); 1000 and more = no limit at all
         let max_fps = if max_fps == 0 {
             // (asked of the system once a second, not every frame: it is a round trip to
             // the window server, and a window only moves to another screen now and then)
-            static RATE: parking_lot::Mutex<Option<(Instant, u32)>> = parking_lot::Mutex::new(None);
+            static RATE: parking_lot::Mutex<Option<(Instant, Option<f64>)>> =
+                parking_lot::Mutex::new(None);
             let mut rate = RATE.lock();
-            match *rate {
+            screen_hz = match *rate {
                 Some((at, r)) if now.duration_since(at) < std::time::Duration::from_secs(1) => r,
                 _ => {
                     let r = self
@@ -876,13 +1022,13 @@ impl App {
                         .as_ref()
                         .and_then(|w| w.current_monitor())
                         .and_then(|m| m.refresh_rate_millihertz())
-                        .map(|mhz| (mhz as f64 / 1000.0).round() as u32)
-                        .filter(|r| *r >= 30)
-                        .unwrap_or(120);
+                        .map(|mhz| mhz as f64 / 1000.0)
+                        .filter(|r| *r >= 29.5);
                     *rate = Some((now, r));
                     r
                 }
-            }
+            };
+            screen_hz.map_or(120, |r| r.round() as u32)
         } else if max_fps >= 1000 {
             0
         } else {
@@ -892,7 +1038,7 @@ impl App {
         // second keep the simulation and the sound going; more is only heat
         // (OMSI_RENDER_OCCLUDED, which draws them anyway, keeps its pace)
         let max_fps = if shown_nothing {
-            if max_fps == 0 { 30 } else { max_fps.min(30) }
+            super::timing::background_limit(max_fps)
         } else {
             max_fps
         };
@@ -914,16 +1060,29 @@ impl App {
                         | wgpu::PresentMode::AutoVsync
                 )
             });
+        self.perf.steady.refresh = screen_hz
+            .filter(|_| vsync_paces && !vr_active)
+            .map(|hz| 1.0 / hz);
         if max_fps > 0 && !vr_active && !vsync_paces {
             let __t = Instant::now();
-            pace_until(
-                now,
-                std::time::Duration::from_secs_f64(1.0 / max_fps as f64),
+            let period = std::time::Duration::from_secs_f64(1.0 / max_fps as f64);
+            let deadline = on_screen_beat(
+                next_deadline(self.perf.frame_deadline, now, __t, period),
+                period,
             );
+            let paced = self.perf.present_at.is_some()
+                && self.perf.frame_deadline.is_some_and(|(_, p)| p == period);
+            self.perf
+                .record_slack(paced.then(|| deadline.saturating_duration_since(__t)));
+            self.perf.frame_deadline = Some((deadline, period));
+            wait_until(deadline);
             self.perf.profile.add(
                 crate::profile_keys::ProfKey::Limiter,
                 __t.elapsed().as_secs_f64(),
             );
+        } else {
+            self.perf.record_slack(None);
+            self.perf.frame_deadline = None;
         }
     }
 
@@ -940,8 +1099,9 @@ impl App {
         };
         let mut finish = false;
         self.perf.frames += 1;
-        // (a second of play drawn: this session started well, see omsi-guard)
-        if self.perf.frames == 60 {
+        // (this session started well, see omsi-guard; not `frames`, which starts again every
+        // second and never gets there below 60 fps)
+        if self.perf.total_frames == 60 {
             omsi_guard::healthy(omsi_guard::journal::Kind::Game);
         }
         let profiling = omsi_cfg::flags::OMSI_PROFILE.is_set();
@@ -1148,18 +1308,62 @@ impl App {
     }
 }
 
-/// Waits for the next frame's deadline (see [`next_deadline`]).
-fn pace_until(frame_start: Instant, period: std::time::Duration) {
+/// A timed wgpu Wait can assert if another thread retires the last
+/// submission between its fence read and its empty-queue check. Poll
+/// without a wait index and sleep between checks while there's room.
+fn gpu_ready_by(device: &wgpu::Device, deadline: Instant) -> Option<Instant> {
+    let step = std::time::Duration::from_micros(400);
+    while Instant::now() < deadline {
+        if device.poll(wgpu::PollType::Poll).ok()?.is_queue_empty() {
+            let now = Instant::now();
+            return (now <= deadline).then_some(now);
+        }
+        if deadline.saturating_duration_since(Instant::now()) <= step {
+            break;
+        }
+        std::thread::sleep(step);
+    }
+    None
+}
+
+/// On Vulkan a present can sit behind several milliseconds of GPU work.
+/// Pacing the CPU submissions alone leaves that variation on screen. Within
+/// the current frame's remaining time, see when the picture is ready, then
+/// aim one period after the last one. Save 1 ms for present itself and
+/// never hold a finished picture back more than 3 ms to match a slow one.
+fn present_target(
+    previous: Option<Instant>,
+    boundary: Option<(Instant, std::time::Duration)>,
+    submitted: Instant,
+    period: std::time::Duration,
+    finish: impl FnOnce(std::time::Duration) -> Option<Instant>,
+) -> Instant {
     use std::time::Duration;
-    static NEXT: parking_lot::Mutex<Option<(Instant, Duration)>> = parking_lot::Mutex::new(None);
+    let (Some(last), Some((start, old_period))) = (previous, boundary) else {
+        return submitted;
+    };
+    if old_period != period {
+        return submitted;
+    }
+    let latest = start + period.saturating_sub(Duration::from_millis(1));
+    if submitted >= latest {
+        return submitted;
+    }
+    // Don't wait a whole low-FPS period for a stalled device. On timeout
+    // go straight to present and start afresh with the next picture.
+    let budget = (latest - submitted).min(Duration::from_millis(16));
+    let Some(ready) = finish(budget) else {
+        return submitted;
+    };
+    (last + period)
+        .min(latest)
+        .min(ready + Duration::from_millis(3))
+        .max(ready)
+}
+
+fn wait_until(deadline: Instant) {
+    use std::time::Duration;
     static LATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000);
-    let mut next = NEXT.lock();
-    let deadline = on_screen_beat(
-        next_deadline(*next, frame_start, Instant::now(), period),
-        period,
-    );
-    *next = Some((deadline, period));
-    drop(next);
     let late = LATE_NS.load(std::sync::atomic::Ordering::Relaxed);
     let margin = Duration::from_nanos(late.min(1_000_000));
     if let Some(rest) = deadline.checked_duration_since(Instant::now()) {
@@ -1193,6 +1397,7 @@ fn on_screen_beat(deadline: Instant, period: std::time::Duration) -> Instant {
 }
 
 /// `deadline` moved to the nearest of the instants `at + k * beat`.
+#[cfg(any(target_os = "ios", test))]
 fn snap_to_beat(deadline: Instant, at: Instant, beat: std::time::Duration) -> Instant {
     if beat.is_zero() {
         return deadline;
@@ -1232,48 +1437,5 @@ fn next_deadline(
 }
 
 #[cfg(test)]
-mod pace_tests {
-    use super::{next_deadline, snap_to_beat};
-    use std::time::{Duration, Instant};
-
-    /// A deadline goes to the screen's nearest refresh, before or after the last one seen.
-    #[test]
-    fn deadlines_keep_to_the_screens_beat() {
-        let us = |x: u64| Duration::from_micros(x);
-        let at = Instant::now() + us(100_000);
-        let beat = us(8_333);
-        assert_eq!(snap_to_beat(at + us(16_000), at, beat), at + us(16_666));
-        assert_eq!(snap_to_beat(at + us(13_000), at, beat), at + us(16_666));
-        assert_eq!(snap_to_beat(at + us(11_000), at, beat), at + us(8_333));
-        assert_eq!(snap_to_beat(at - us(9_000), at, beat), at - us(8_333));
-        assert_eq!(snap_to_beat(at + us(5), at, Duration::ZERO), at + us(5));
-    }
-
-    /// Frames of uneven length keep to deadlines a period apart; a little late is made up,
-    /// a long frame starts the count anew; a new limit starts from the frame's start.
-    #[test]
-    fn deadlines_keep_one_clock() {
-        let ms = |x: u64| Duration::from_millis(x);
-        let (t0, p) = (Instant::now(), ms(10));
-        let d1 = next_deadline(None, t0, t0 + ms(3), p);
-        assert_eq!(d1, t0 + ms(10));
-        // a frame of 7 ms or of 2 ms: the next deadline is still 10 ms on
-        assert_eq!(next_deadline(Some((d1, p)), d1, d1 + ms(7), p), t0 + ms(20));
-        assert_eq!(next_deadline(Some((d1, p)), d1, d1 + ms(2), p), t0 + ms(20));
-        // 2 ms late: kept (the next frame makes it up)
-        assert_eq!(
-            next_deadline(Some((d1, p)), d1, d1 + ms(12), p),
-            t0 + ms(20)
-        );
-        // 5 ms late: a new count from now
-        assert_eq!(
-            next_deadline(Some((d1, p)), d1, d1 + ms(15), p),
-            d1 + ms(15)
-        );
-        // another limit
-        assert_eq!(
-            next_deadline(Some((d1, p)), d1, d1 + ms(1), ms(20)),
-            d1 + ms(20)
-        );
-    }
-}
+#[path = "pace_tests.rs"]
+mod pace_tests;

@@ -6,11 +6,17 @@
 //! the player, the cars' pictures (`crate::view_sync::traffic`) and their sounds
 //! (`crate::view_sync::traffic_audio`).
 
+mod bus_hof;
 mod control;
+mod given;
 mod mirror;
 mod parked;
+mod police;
 mod population;
 mod setup;
+#[cfg(test)]
+pub(crate) use setup::apply_settings;
+pub(crate) use setup::drive_through_parked;
 mod table;
 mod trains;
 
@@ -20,6 +26,7 @@ use hashbrown::HashMap;
 use omsi_sim::ai_motion::{AiBody, MotionKind};
 use omsi_sim::ai_traffic::TrafficSim;
 use omsi_sim::ai_traffic::bus_service::BusService;
+use omsi_sim::ai_traffic::lateral::{PARK_IN_LOOK_AHEAD, park_approach_distance};
 use omsi_sim::ai_traffic::setup::RandomTypes;
 use omsi_sim::traffic::{AiState, LaneKind, Network};
 use omsi_sim::{VehicleInstance, VehicleType};
@@ -45,12 +52,16 @@ struct ScriptEnvironment {
     street_cond: f32,
     snow_on_road: bool,
     standing_water: f32,
+    /// The weather's visibility (m).
+    sight: f32,
 }
 
 impl ScriptEnvironment {
-    /// How the road holds the AI drivers back (`AiState::caution`): 1 dry, 0.875 wet, 0.75 under snow.
-    fn caution(&self) -> f32 {
-        1.0 - 0.125 * self.street_cond.clamp(0.0, 2.0)
+    /// What the weather asks of an AI driver: caution on the road (1 dry, 0.875 wet, 0.75
+    /// under snow) and no faster than they can stop within the visibility.
+    fn apply_driver(&self, state: &mut omsi_sim::traffic::AiState) {
+        state.caution = 1.0 - 0.125 * self.street_cond.clamp(0.0, 2.0);
+        state.sight = self.sight;
     }
 
     fn apply_road(&self, host: &mut omsi_sim::VehicleHost) {
@@ -88,8 +99,12 @@ pub struct Traffic {
     /// the player's own bus is heard from its cab (#1286).
     pub(crate) riding_sounds: Option<(u64, omsi_audio::SoundSet)>,
     pub(crate) ridden: Option<u64>,
+    /// The stop button the player holds down in the bus ridden in (`on_foot::ride_buttons`).
+    pub(crate) held_button: Option<crate::on_foot::ride_buttons::HeldButton>,
     /// `[sound_ai]` configurations by file.
     pub(crate) sound_cfgs: HashMap<std::path::PathBuf, Option<Arc<omsi_vehicle::SoundCfg>>>,
+    /// The depot file of the random traffic's buses, by vehicle folder (`bus_hof`).
+    pub(crate) traffic_hofs: HashMap<std::path::PathBuf, Option<Arc<omsi_vehicle::Hof>>>,
     /// Shared script environment for existing AI and for their next `{init}`.
     script_environment: Option<ScriptEnvironment>,
     /// What each vehicle definition (by its file) is heard with, its paths resolved once:
@@ -139,8 +154,10 @@ impl Traffic {
             sounds: HashMap::new(),
             orphan_sounds: Vec::new(),
             riding_sounds: None,
+            held_button: None,
             ridden: None,
             sound_cfgs: HashMap::new(),
+            traffic_hofs: HashMap::new(),
             script_environment: None,
             sound_plans: HashMap::new(),
             lamp_turn: 0,
@@ -173,20 +190,21 @@ impl Traffic {
     }
 
     /// Refresh shared script inputs even while paused, and keep them for new vehicles.
-    pub(crate) fn set_script_environment(&mut self, host: &omsi_sim::VehicleHost) {
+    pub(crate) fn set_script_environment(&mut self, host: &omsi_sim::VehicleHost, sight: f32) {
         let environment = ScriptEnvironment {
             values: host.system_values(),
             wind: host.wind,
             street_cond: host.street_cond,
             snow_on_road: host.snow_on_road,
             standing_water: host.standing_water,
+            sight,
         };
         if !self.sim.mirror {
             for car in &mut self.sim.cars {
                 let host = &mut car.vehicle.host;
                 host.apply_ai_globals(&environment.values);
                 environment.apply_road(host);
-                car.state.caution = environment.caution();
+                environment.apply_driver(&mut car.state);
             }
         }
         self.script_environment = Some(environment);

@@ -113,19 +113,38 @@ pub(crate) struct App {
     pub(crate) pipeline: crate::sim_thread::Pipeline,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HEADSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(windows)]
+pub(crate) fn could_not_start_vr(e: &anyhow::Error) -> String {
+    omsi_ui::i18n::tr_fill_words("Could not start VR ({e})", &[("{e}", e)])
+}
+
 #[rustfmt::skip]
 impl App {
     #[cfg(windows)]
     pub(crate) fn vr_active(&self) -> bool {
+        #[cfg(test)]
+        if TEST_HEADSET.get() {
+            return true;
+        }
         self.xr.vr.is_some()
     }
 
     #[cfg(not(windows))]
     pub(crate) fn vr_active(&self) -> bool {
+        #[cfg(test)]
+        if TEST_HEADSET.get() {
+            return true;
+        }
         false
     }
 
     pub(crate) fn resumed_impl(&mut self, event_loop: &ActiveEventLoop) {
+        omsi_audio::mixer::set_away(false);
         crate::frame_stages::log_order();
         if let Some(window) = self.window.clone() {
             if self.gfx.bootstrap.is_some() {
@@ -148,6 +167,8 @@ impl App {
                     )
                     .ok();
                     self.last = Instant::now();
+                } else if let Some(build) = self.gfx.session_build.as_mut() {
+                    build.surface_owed = true;
                 } else if let Some(ws) = self.gfx.starting.as_ref().filter(|ws| ws.start.early()) {
                     self.gfx.surface = SurfaceState::early(
                         self.gfx.instance.as_ref().expect("graphics instance"),
@@ -225,31 +246,32 @@ impl App {
         {
             let mut monitors: Vec<_> = event_loop.available_monitors().collect();
             monitors.sort_by_key(|m| m.position().x);
-            let row = monitors.windows(3).find(|row| {
-                let size = row[0].size();
-                row.iter()
-                    .all(|m| m.size() == size && m.position().y == row[0].position().y)
-                    && row[1].position().x == row[0].position().x + size.width as i32
-                    && row[2].position().x == row[1].position().x + size.width as i32
-            });
-            if let Some(row) = row {
-                let size = row[0].size();
+            let places: Vec<_> = monitors
+                .iter()
+                .map(|m| (m.position().x, m.position().y, m.size().width, m.size().height))
+                .collect();
+            let home = crate::startup::home_monitor(event_loop)
+                .and_then(|home| monitors.iter().position(|m| *m == home));
+            let layout = self.settings.triple.layout;
+            let screens = layout.count();
+            if let Some(first) = layout.row(&places, home).map(|i| &monitors[i]) {
+                let size = first.size();
                 if self.settings.fullscreen
                     || gamescope
                     || resolution.is_some()
                     || self.args.size != crate::cli::DEFAULT_SIZE
                 {
                     log::info!(
-                        "triple screen: spanning three monitors instead of the fullscreen / window size settings"
+                        "triple screen: spanning {screens} monitors instead of the fullscreen / window size settings"
                     );
                 }
                 self.gfx.spanned = true;
                 attrs = attrs
                     .with_fullscreen(None)
                     .with_decorations(false)
-                    .with_position(row[0].position())
-                    .with_inner_size(winit::dpi::PhysicalSize::new(size.width * 3, size.height));
-                log::info!("triple screen: spanning {}x{}", size.width * 3, size.height);
+                    .with_position(first.position())
+                    .with_inner_size(winit::dpi::PhysicalSize::new(size.width * screens, size.height));
+                log::info!("triple screen: spanning {}x{}", size.width * screens, size.height);
             } else {
                 log::warn!(
                     "triple screen: no equal horizontal monitor row found; using configured window size (Surround/Eyefinity can expose one wide display)"
@@ -554,13 +576,16 @@ impl App {
                 self.settings.vr_desktop_mirror,
             ) {
                 Ok(vr) => self.xr.vr = Some(vr),
-                Err(e) => log::error!("OpenXR could not start: {e:#}"),
+                Err(e) => {
+                    log::error!("OpenXR could not start: {e:#}");
+                    self.service_msg = Some((could_not_start_vr(&e), 15.0));
+                }
             }
         }
         let upload = renderer.upload_speed_mb_s();
         log::info!("graphics: {upload:.0} MB/s copied towards the card");
         if upload < SLOW_UPLOAD_MB_S {
-            log::error!(
+            log::warn!(
                 "graphics: the driver copies only {upload:.0} MB/s towards the card (thousands are usual); every texture and buffer the game sends waits on it, down to a few frames a second - restarting the computer usually brings it back"
             );
             self.service_msg = Some((
@@ -662,6 +687,10 @@ impl App {
             &self.args.map,
             Progress::Indeterminate,
         );
+        // (every way of loading comes here: the map's own loading pictures from now on)
+        if let Some(dir) = omsi_cfg::resolve_path(&self.args.root, &self.args.map).parent() {
+            self.gfx.loading.set_map_dir(dir);
+        }
         if self.net.lan.is_none() && !self.args.all && self.args.radius.is_none() {
             let args = self.args.clone();
             self.gfx.map_opening = std::thread::Builder::new()
@@ -711,6 +740,7 @@ impl App {
         }
         let renderer = self.renderer.take().expect("renderer");
         let mut scene = renderer.new_scene();
+        applog::log_phone_memory("as the map starts to load", &renderer, &scene);
         self.session.envir = omsi_content::Envir::load(&self.args.root.join("envir.cfg")).ok();
         // the weather cycle: a first weather that suits the month, the others after it
         if crate::weather_cycle::is_cycle(self.args.weather.as_deref()) {
@@ -759,14 +789,16 @@ impl App {
                         .args
                         .view_distance
                         .or_else(settings::view_distance)
-                        .unwrap_or(1200.0)
-                        .max(omsi_map::tile_size());
+                        .unwrap_or(tiles::DEFAULT_VIEW_DISTANCE)
+                        .clamp(omsi_map::tile_size(), tiles::MAX_VIEW_DISTANCE);
                     w.set_fast_texture_loads(true);
                     let video = video_memory_limit(&self.settings);
                     let textures = texture_budget(video);
                     w.set_texture_budget(textures);
                     w.set_video_memory_limit(video);
-                    w.set_texture_memory_saver(self.settings.texture_vram_saver);
+                    w.set_texture_memory_saver(effective_texture_memory_saver(
+                        self.settings.texture_vram_saver,
+                    ));
                     log::info!(
                         "texture budget: {:.0} MB, video memory: {:.0} MB (0 = the driver's budget)",
                         textures as f64 / 1e6,
@@ -776,7 +808,7 @@ impl App {
                         w.clone(),
                         &start_centers(&self.args, &cam, Some(&w)),
                         distance,
-                        700.0,
+                        self.settings.force_minimum_loading,
                         crate::release_free_memory,
                     ));
                     self.world = Some(w);
@@ -860,6 +892,7 @@ impl App {
                 self.started.elapsed().as_secs_f64(),
                 w.loaded_tiles().len()
             );
+            applog::log_phone_memory("with the map loaded", &renderer, &scene);
             self.begin_session_setup(event_loop, SessionEntry::Streamed(w, cam), renderer, scene);
             return false;
         };
@@ -883,6 +916,9 @@ impl App {
         self.gfx.loading.update(
             Phase::Map, status, detail, Progress::count(done as usize, total as usize),
         );
+        if let Some(w) = &self.world {
+            self.gfx.loading.set_map_dir(&w.map_dir);
+        }
         self.renderer = Some(renderer);
         self.scene = Some(scene);
         self.present_loading();
@@ -1197,10 +1233,29 @@ pub(crate) fn streaming(cx: StreamingCx) {
         scene,
         Some(Instant::now() + std::time::Duration::from_millis(2)),
     );
-    r.trim_targets_for_budget(scene, video_memory_limit(&cx.common.settings));
+    r.trim_targets_for_budget(scene, w.video_memory_limit_bytes());
+    w.set_camera_view(cx.view.camera.as_ref().map(|c| {
+        let yaw = (c.yaw as f64).to_radians();
+        ((yaw.sin(), yaw.cos()), c.fov_deg)
+    }));
     w.update_texture_budget(r, scene, &centers, false);
     if centers.is_empty() {
         return;
+    }
+    {
+        let strain = omsi_scene::card_strain(
+            video_memory_limit(&cx.common.settings),
+            r.gpu_memory(scene),
+        );
+        if cx.gfx.gfx.window_hidden {
+            streamer.pause_pressure();
+        } else {
+            let limit = cx.common.settings.max_fps;
+            streamer.note_pressure(
+                strain,
+                (1..1000).contains(&limit).then_some(limit as f32),
+            );
+        }
     }
     let changed = streamer.update(
         r,

@@ -44,7 +44,7 @@ impl World for StopWeights {
     fn bus_stops(&self) -> &[(i64, DVec3, f64, String)] {
         &[]
     }
-    fn waiting_places(&self) -> &[(i64, DVec3, f64, f32)] {
+    fn waiting_places(&self) -> &[crate::world_data::WaitingPlace] {
         &[]
     }
     fn object_positions(&self) -> &crate::world_data::ObjectPlaces {
@@ -77,6 +77,9 @@ fn trip() -> Arc<DutyTrip> {
             (3, "Scunthorpe Bus Station Arrivals".into(), true),
             (4, "Scunthorpe Bus Station".into(), true),
         ],
+        previous_terminus: None,
+        previous_end: None,
+        next_trip: None,
     })
 }
 

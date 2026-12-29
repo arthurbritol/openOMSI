@@ -62,6 +62,10 @@ fn arriving_ai_uses_the_timetable_stop_not_a_neighbour() {
         speed: 0.0,
         entry_open: vec![true],
         exit_open: vec![true],
+        ramp_ready: true,
+        ramp_doors_ready: Vec::new(),
+        ramp_anchor: None,
+        lift_at: None,
         walk_open: None,
         interior: 0.0,
         air: CabinAir::default(),
@@ -322,6 +326,7 @@ fn test_stop(name: &str, alias: &str) -> PaxStop {
         lane: None,
         was_near: false,
         near: false,
+        out_of_reach: 0.0,
         clock_ms: 0.0,
         want: 0,
         factor: 1.0,
@@ -638,6 +643,7 @@ fn stop(alias: &str) -> PaxStop {
         lane: None,
         was_near: false,
         near: false,
+        out_of_reach: 0.0,
         clock_ms: 0.0,
         want: 0,
         factor: 1.0,
@@ -682,20 +688,33 @@ fn passengers_request_between_departure_and_the_approach() {
     late.dest = early.dest.clone();
 
     // A rider can ask just after pulling away, while another waits until the approach.
-    assert!(!early.wants_stop_at(&stop, DVec3::Y * 1000.0, false));
+    assert!(!early.wants_stop_at(&stop, DVec3::Y * 1000.0, false, false));
     assert_eq!(early.stop_request_at, None);
-    assert!(early.wants_stop_at(&stop, DVec3::Y * 1000.0, true));
-    assert!(!middle.wants_stop_at(&stop, DVec3::Y * 1000.0, true));
-    assert!(!late.wants_stop_at(&stop, DVec3::Y * 1000.0, true));
+    assert!(early.wants_stop_at(&stop, DVec3::Y * 1000.0, true, false));
+    assert!(!middle.wants_stop_at(&stop, DVec3::Y * 1000.0, true, false));
+    assert!(!late.wants_stop_at(&stop, DVec3::Y * 1000.0, true, false));
     // Repeated frames do not draw a new point or shorten the leg used to choose it.
     for _ in 0..120 {
-        assert!(!middle.wants_stop_at(&stop, DVec3::Y * 600.0, true));
+        assert!(!middle.wants_stop_at(&stop, DVec3::Y * 600.0, true, false));
         assert_eq!(middle.stop_request_at, Some((42, 550.0)));
     }
-    assert!(middle.wants_stop_at(&stop, DVec3::Y * 550.0, true));
-    assert!(!late.wants_stop_at(&stop, DVec3::Y * 100.01, true));
-    assert!(late.wants_stop_at(&stop, DVec3::Y * 100.0, true));
-    assert!(late.wants_stop_at(&stop, stop.pos, false));
+    assert!(middle.wants_stop_at(&stop, DVec3::Y * 550.0, true, false));
+    assert!(!late.wants_stop_at(&stop, DVec3::Y * 100.01, true, false));
+    assert!(late.wants_stop_at(&stop, DVec3::Y * 100.0, true, false));
+    assert!(late.wants_stop_at(&stop, stop.pos, false, false));
+}
+
+/// `pax_ask_early` (#3374): also whoever draws the latest point asks by half way.
+#[test]
+fn early_requests_come_in_the_first_half_of_the_way() {
+    let stop = request_stop();
+    for (draw, asks_at) in [(0.0, 500.0), (0.5, 750.0), (1.0, 1000.0)] {
+        let mut rider = Pax::new(1.1, draw);
+        rider.dest = Some(stop.name.clone());
+        rider.wants_stop_at(&stop, DVec3::Y * 1000.0, true, true);
+        assert_eq!(rider.stop_request_at, Some((stop.id, asks_at)));
+        assert!(rider.wants_stop_at(&stop, DVec3::Y * asks_at, true, true));
+    }
 }
 
 #[test]
@@ -706,19 +725,19 @@ fn short_legs_keep_random_requests_after_departure() {
         let mut late = Pax::new(1.1, 0.2);
         early.dest = Some(stop.name.clone());
         late.dest = early.dest.clone();
-        assert!(!early.wants_stop_at(&stop, DVec3::Y * length, false));
-        assert!(!early.wants_stop_at(&stop, DVec3::Y * length, true));
-        assert!(!late.wants_stop_at(&stop, DVec3::Y * length, true));
+        assert!(!early.wants_stop_at(&stop, DVec3::Y * length, false, false));
+        assert!(!early.wants_stop_at(&stop, DVec3::Y * length, true, false));
+        assert!(!late.wants_stop_at(&stop, DVec3::Y * length, true, false));
         let early_point = early.stop_request_at.unwrap().1;
         let late_point = late.stop_request_at.unwrap().1;
         assert!(0.0 < late_point && late_point < early_point && early_point < length);
         let between = (early_point + late_point) / 2.0;
         for _ in 0..120 {
-            assert!(early.wants_stop_at(&stop, DVec3::Y * between, true));
-            assert!(!late.wants_stop_at(&stop, DVec3::Y * between, true));
+            assert!(early.wants_stop_at(&stop, DVec3::Y * between, true, false));
+            assert!(!late.wants_stop_at(&stop, DVec3::Y * between, true, false));
             assert_eq!(late.stop_request_at, Some((stop.id, late_point)));
         }
-        assert!(late.wants_stop_at(&stop, DVec3::Y * late_point, true));
+        assert!(late.wants_stop_at(&stop, DVec3::Y * late_point, true, false));
     }
 }
 
@@ -726,14 +745,14 @@ fn short_legs_keep_random_requests_after_departure() {
 fn stop_requests_match_the_destination_and_its_timetable_alias() {
     let stop = request_stop();
     let mut passenger = Pax::new(1.1, 0.5);
-    assert!(!passenger.wants_stop_at(&stop, stop.pos, true));
+    assert!(!passenger.wants_stop_at(&stop, stop.pos, true, false));
     passenger.dest = Some("Königsrath, Bf. Pause".into());
-    assert!(!passenger.wants_stop_at(&stop, stop.pos, true));
+    assert!(!passenger.wants_stop_at(&stop, stop.pos, true, false));
     assert_eq!(passenger.stop_request_at, None);
     passenger.dest = Some(stop.alias.clone());
-    assert!(passenger.wants_stop_at(&stop, stop.pos, true));
+    assert!(passenger.wants_stop_at(&stop, stop.pos, true, false));
     passenger.dest = Some(stop.name.clone());
-    assert!(passenger.wants_stop_at(&stop, stop.pos, true));
+    assert!(passenger.wants_stop_at(&stop, stop.pos, true, false));
 }
 
 #[test]
@@ -749,8 +768,8 @@ fn stop_request_distances_vary_and_repeat_with_the_passenger_seed() {
         let mut repeated = Pax::new(1.1, second.rand_f());
         passenger.dest = Some(stop.name.clone());
         repeated.dest = passenger.dest.clone();
-        passenger.wants_stop_at(&stop, DVec3::Y * 1000.0, true);
-        repeated.wants_stop_at(&stop, DVec3::Y * 1000.0, true);
+        passenger.wants_stop_at(&stop, DVec3::Y * 1000.0, true, false);
+        repeated.wants_stop_at(&stop, DVec3::Y * 1000.0, true, false);
         assert_eq!(passenger.stop_request_at, repeated.stop_request_at);
         let distance = passenger.stop_request_at.unwrap().1;
         assert!((100.0..=1000.0).contains(&distance));
@@ -769,9 +788,25 @@ fn a_timetable_stop_can_be_requested_before_its_tile_loads() {
     let target = humans.player_next_stop.as_ref().unwrap();
     let mut passenger = Pax::new(1.1, 1.0);
     passenger.dest = Some(planned.1);
-    assert!(passenger.wants_stop_at(target, DVec3::ZERO, true));
+    assert!(passenger.wants_stop_at(target, DVec3::ZERO, true, false));
     humans.set_player_next_stop(None);
     assert!(humans.player_next_stop.is_none());
+}
+
+#[test]
+fn a_stop_missing_from_busstops_cfg_is_requested_before_its_tile_loads() {
+    let mut humans = PeopleSim::new(Path::new("/nonexistent"), 200);
+    humans.stop_names = Some(HashMap::from([(7, "Listed".to_string())]));
+    humans.set_player_next_stop(Some((42, "Next stop", Some(DVec3::Y * 17000.0))));
+    let target = humans.player_next_stop.as_ref().unwrap();
+    let mut passenger = Pax::new(1.1, 1.0);
+    passenger.dest = Some("42".into());
+    assert!(passenger.wants_stop_at(target, DVec3::ZERO, true, false));
+    passenger.dest = Some("43".into());
+    assert!(!passenger.wants_stop_at(target, DVec3::ZERO, true, false));
+    // an AI bus brings no name of its own
+    let listed = humans.request_stop(7, None, Some(DVec3::ZERO)).unwrap();
+    assert!(listed.is_named("Listed"));
 }
 
 #[test]
@@ -837,7 +872,7 @@ fn the_other_platform_of_the_stop_keeps_the_request_point() {
     let stop = request_stop();
     let mut rider = Pax::new(1.1, 0.5);
     rider.dest = Some(stop.name.clone());
-    assert!(!rider.wants_stop_at(&stop, DVec3::Y * 1000.0, true));
+    assert!(!rider.wants_stop_at(&stop, DVec3::Y * 1000.0, true, false));
     let point = rider.stop_request_at.unwrap().1;
     // nearer now, the bus takes the stop's other object (same name) for the next stop
     let other = RequestStop {
@@ -845,9 +880,9 @@ fn the_other_platform_of_the_stop_keeps_the_request_point() {
         pos: stop.pos + DVec3::X * 20.0,
         ..stop.clone()
     };
-    assert!(!rider.wants_stop_at(&other, DVec3::Y * (point + 10.0), true));
+    assert!(!rider.wants_stop_at(&other, DVec3::Y * (point + 10.0), true, false));
     assert_eq!(rider.stop_request_at, Some((43, point)));
-    assert!(rider.wants_stop_at(&other, DVec3::Y * (point - 10.0), true));
+    assert!(rider.wants_stop_at(&other, DVec3::Y * (point - 10.0), true, false));
 }
 
 /// A depot file of one line, 7, with three routes: out to the hospital (its sign
@@ -996,6 +1031,7 @@ fn the_people_waiting_keep_the_floor_of_their_place() {
             id: 1,
             ty: ty.clone(),
             variant: 0,
+            base_variant: 0,
             position: DVec3::ZERO,
             heading: 0.0,
             lheading: 0.0,
@@ -1018,6 +1054,7 @@ fn the_people_waiting_keep_the_floor_of_their_place() {
             why: "",
             puppet: None,
             remote: false,
+            carry: Default::default(),
         }
     };
     let floor = |h: &mut PeopleSim, task, spot| {
@@ -1066,6 +1103,7 @@ fn a_player_standing_at_a_stop_has_the_buses_stop() {
         id: 1,
         ty: ty.clone(),
         variant: 0,
+        base_variant: 0,
         position: at,
         heading: 0.0,
         lheading: 0.0,
@@ -1090,6 +1128,7 @@ fn a_player_standing_at_a_stop_has_the_buses_stop() {
             mode: PuppetMode::Avatar,
         }),
         remote: false,
+        carry: Default::default(),
     };
     let cases = [
         (DVec3::new(2.0, 12.0, 0.0), 0.0, Place::Ground, true),
@@ -1110,4 +1149,195 @@ fn a_player_standing_at_a_stop_has_the_buses_stop() {
     h.people = vec![walker(DVec3::new(2.0, 12.0, 0.0), 0.0, Place::Ground)];
     h.people[0].puppet = None;
     assert!(!h.stop_wishes().1.contains(&4));
+}
+
+/// At the terminus the duty is on the next trip as soon as the bus has served it, but
+/// the people waiting there get on only once the display shows where it goes now (#4407):
+/// in OMSI 2 they board by the display alone.
+#[test]
+fn at_the_terminus_nobody_boards_before_the_display_is_changed() {
+    let trip = Arc::new(DutyTrip {
+        name: "100".into(),
+        departure: 0.0,
+        terminus: "Lincoln Bus Station".into(),
+        public: true,
+        stops: vec![
+            (1, "Scunthorpe Bus Station".into(), true),
+            (2, "Ashby".into(), true),
+            (3, "Lincoln Bus Station".into(), true),
+        ],
+        previous_terminus: Some("Scunthorpe Bus Station".into()),
+        previous_end: None,
+        next_trip: None,
+    });
+    let takes = Takes::Duty {
+        trip,
+        next: 0,
+        done: false,
+    };
+    let here = test_stop("Scunthorpe Bus Station", "");
+    let waiting: HashSet<String> = ["Gainsborough".to_string()].into_iter().collect();
+    let fit_for = |shown: &str| fit(1, &here, Some("Ashby"), &waiting, shown, &takes);
+
+    // the depot file's sign of the last trip, however it spells it
+    assert_eq!(fit_for("Scunthorpe"), None);
+    assert_eq!(fit_for("100 Scunthorpe"), None);
+    assert_eq!(fit_for("Scunthorpe Bus Station"), None);
+    // set for this trip: on they get, the depot file's spelling as before
+    assert_eq!(fit_for("Lincoln"), Some(Fit::Duty));
+    assert_eq!(fit_for("100 Lincoln Bus Station"), Some(Fit::Duty));
+}
+
+/// The last trip's sign keeps the people off only while the bus waits at the terminus:
+/// driven on with the sign left unchanged, the people at the next stops board by the duty
+/// as before (#4407).
+#[test]
+fn past_the_terminus_an_unchanged_sign_no_longer_keeps_people_off() {
+    let trip = Arc::new(DutyTrip {
+        name: "100".into(),
+        departure: 0.0,
+        terminus: "Lincoln Bus Station".into(),
+        public: true,
+        stops: vec![
+            (1, "Scunthorpe Bus Station".into(), true),
+            (2, "Ashby".into(), true),
+            (3, "Lincoln Bus Station".into(), true),
+        ],
+        previous_terminus: Some("Scunthorpe Bus Station".into()),
+        previous_end: None,
+        next_trip: None,
+    });
+    let waiting: HashSet<String> = ["Gainsborough".to_string()].into_iter().collect();
+    // left the terminus: the duty is due at Ashby now
+    let takes = Takes::Duty {
+        trip: trip.clone(),
+        next: 1,
+        done: false,
+    };
+    let ashby = test_stop("Ashby", "");
+    assert_eq!(
+        fit(
+            2,
+            &ashby,
+            Some("Lincoln Bus Station"),
+            &waiting,
+            "Scunthorpe",
+            &takes
+        ),
+        Some(Fit::Duty)
+    );
+    // still at the terminus, but at another stop than the trip's first: not held back
+    let takes = Takes::Duty {
+        trip,
+        next: 0,
+        done: false,
+    };
+    assert_eq!(
+        fit(
+            2,
+            &ashby,
+            Some("Lincoln Bus Station"),
+            &waiting,
+            "Scunthorpe",
+            &takes
+        ),
+        Some(Fit::Duty)
+    );
+}
+
+/// The duty's trips of #4407 with the bus arriving at a stand of its own (object 9) before
+/// it moves on to the departure stand (object 1), `previous` the last trip's terminus.
+fn trip_after(previous: &str, terminus: &str) -> Arc<DutyTrip> {
+    Arc::new(DutyTrip {
+        name: "100".into(),
+        departure: 0.0,
+        terminus: terminus.into(),
+        public: true,
+        stops: vec![
+            (1, "Scunthorpe Bus Station".into(), true),
+            (2, "Ashby".into(), true),
+            (3, terminus.into(), true),
+        ],
+        previous_terminus: Some(previous.into()),
+        previous_end: Some((9, "Scunthorpe Arrivals".into())),
+        next_trip: None,
+    })
+}
+
+/// Where the last trip ended at an arrival stand apart from the departure stand, the people
+/// there whose lines go to the new trip's terminus wait for the display too, and board by
+/// the duty once the bus has left (#4407).
+#[test]
+fn at_a_separate_arrival_stand_the_old_sign_keeps_people_off_too() {
+    let trip = trip_after("Scunthorpe Bus Station", "Lincoln Bus Station");
+    let arrivals = test_stop("Scunthorpe Arrivals", "");
+    let lines: HashSet<String> = ["Lincoln Bus Station".to_string()].into_iter().collect();
+    let at = |next: usize, shown: &str| {
+        let takes = Takes::Duty {
+            trip: trip.clone(),
+            next,
+            done: false,
+        };
+        fit(9, &arrivals, None, &lines, shown, &takes)
+    };
+    assert_eq!(
+        at(0, "Scunthorpe"),
+        None,
+        "the last trip's sign at the arrival stand"
+    );
+    assert_eq!(at(0, "Lincoln Bus Station"), Some(Fit::Terminus));
+    // gone on with the sign left: the hold is over
+    assert_eq!(at(1, "Scunthorpe"), Some(Fit::Duty));
+}
+
+/// Two trips in a row to the same terminus (a loop back to where it started): the sign is
+/// right for both, so nobody is kept off.
+#[test]
+fn consecutive_trips_to_the_same_terminus_keep_nobody_off() {
+    let trip = trip_after("Scunthorpe Bus Station", "Scunthorpe Bus Station");
+    let takes = Takes::Duty {
+        trip,
+        next: 0,
+        done: false,
+    };
+    let here = test_stop("Scunthorpe Bus Station", "");
+    let waiting: HashSet<String> = ["Gainsborough".to_string()].into_iter().collect();
+    assert_eq!(
+        fit(1, &here, Some("Ashby"), &waiting, "Scunthorpe", &takes),
+        Some(Fit::Duty)
+    );
+}
+
+/// On the way, a sign set to something else altogether is weighed as it was before the
+/// hold: the last trip's terminus changes nothing there.
+#[test]
+fn a_different_sign_on_the_way_is_weighed_as_before() {
+    let with = trip_after("Scunthorpe Bus Station", "Lincoln Bus Station");
+    let mut plain = (*with).clone();
+    plain.previous_terminus = None;
+    plain.previous_end = None;
+    let ashby = test_stop("Ashby", "");
+    let waiting: HashSet<String> = ["Gainsborough".to_string()].into_iter().collect();
+    for shown in ["Gainsborough", "Brigg", "Scunthorpe"] {
+        let fit_with = |trip: Arc<DutyTrip>| {
+            let takes = Takes::Duty {
+                trip,
+                next: 1,
+                done: false,
+            };
+            fit(
+                2,
+                &ashby,
+                Some("Lincoln Bus Station"),
+                &waiting,
+                shown,
+                &takes,
+            )
+        };
+        assert_eq!(
+            fit_with(with.clone()),
+            fit_with(Arc::new(plain.clone())),
+            "{shown}"
+        );
+    }
 }

@@ -117,6 +117,10 @@ pub(crate) fn bus_file(fp: &str) -> Option<PathBuf> {
     buses().bus_file(fp)
 }
 
+pub(crate) fn mounted_as(bus: &str) -> Option<PathBuf> {
+    buses().mounted_as(bus)
+}
+
 /// What a refused file is held back by: its SHA-256 and the kind of file its name says it is.
 /// `quarantine` judges a file by its name, so the same bytes under another name are another
 /// case: a `.bus` file sent again as a `.wav` (refused: no sound) must not cost the bus its
@@ -234,6 +238,9 @@ impl Buses {
             }
         }
         log::info!("vehicles: {} buses players sent are kept", found.len());
+        // (marked before the store is seen: a request that finds it open finds it unchecked)
+        self.unvetted.store(true, Ordering::SeqCst);
+        self.vetting.store(false, Ordering::SeqCst);
         *self.lock() = Some(Vehicles {
             store,
             dir: vdir,
@@ -344,10 +351,18 @@ impl Buses {
         // the whole write. The write goes to a file of its own and is renamed into place.)
         let store = self.lock().as_ref().ok_or("no store")?.store.clone();
         store.put(e, data).map_err(|x| x.to_string())?;
+        // (not served by its SHA-256 yet: a file comes into `sizes` only with a bus that
+        // passed `guard` (`commit`) - a protected file sent without DONE, or before it, was
+        // fetched back with BLOB or PIECE)
+        Ok(())
+    }
+
+    /// A test's file served by its SHA-256 as `commit` serves those of a bus that was kept.
+    #[cfg(test)]
+    pub(super) fn serve_for_test(&self, e: &Entry) {
         if let Some(v) = self.lock().as_mut() {
             v.sizes.insert(e.sha256.to_ascii_lowercase(), e.size);
         }
-        Ok(())
     }
 
     /// The file with that SHA-256, if it is kept here.
@@ -532,6 +547,23 @@ impl Buses {
     pub(super) fn commit(&self, m: VehicleManifest) -> Result<(String, bool), String> {
         let m = m.validated()?;
         let fp = m.fingerprint();
+        // a protected (payware) bus, or one its author keeps back, is not kept, so never passed
+        // on (`guard`; its meshes read from the store, outside the lock)
+        if !self.is_kept(&fp) {
+            let store = self
+                .lock()
+                .as_ref()
+                .map(|v| v.store.clone())
+                .ok_or("no store")?;
+            if let Some(why) =
+                crate::mods::guard::came_kept(&m, &crate::mods::guard::Packs::installed(), |e| {
+                    store.read(e).ok()
+                })
+            {
+                log::info!("vehicles: {} is not kept: {why}", m.bus);
+                return Err(crate::mods::failure::says::KEPT_BACK.into());
+            }
+        }
         let mut g = self.lock();
         let v = g.as_mut().ok_or("no store")?;
         if v.manifests.iter().any(|(f, _)| *f == fp) {
@@ -664,6 +696,19 @@ impl Buses {
         // lookups elsewhere stay, and every fetched bus no longer emptied them all)
         omsi_cfg::content_added_at(&at);
         Some(at)
+    }
+
+    /// The file of the mounted bus whose list names it `bus` (the last that came).
+    pub(super) fn mounted_as(&self, bus: &str) -> Option<PathBuf> {
+        let bus = identity::key(bus)?;
+        let g = self.lock();
+        let v = g.as_ref()?;
+        let named = |m: &VehicleManifest| identity::key(&m.bus).as_ref() == Some(&bus);
+        let mut kept = v.manifests.iter().rev();
+        let fp = kept.find(|(fp, m)| v.mounted.contains(fp) && named(m))?;
+        let fp = fp.0.clone();
+        drop(g);
+        self.bus_file(&fp)
     }
 
     /// The bus file of `fp` where it is mounted.

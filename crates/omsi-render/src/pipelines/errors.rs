@@ -16,6 +16,9 @@ pub(crate) struct ErrorFlags {
 /// with one bad texture makes one or two (60 a second); a dead device makes hundreds a second.
 const INVALID_FLOOD: u64 = 1500;
 
+/// Every uncaptured GPU error of the process, for the session's record.
+pub(crate) static GPU_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Frames in a row whose work the device turned away (`Queue::submit` refused it for an invalid
 /// resource) that make the renderer be built again, and, the next time, the device be taken for
 /// lost: about two seconds of nothing drawn. A bad texture spoils a frame or two; one of the
@@ -157,6 +160,7 @@ pub(crate) fn install(
                 note_out_of_memory();
             }
             let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            GPU_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let text = gpu_error_text(&e);
             if text.contains("Queue::submit") {
                 refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -197,7 +201,7 @@ pub(crate) fn install(
             if blame_rt {
                 // (the ray tracing goes first: the likelier cause, and the dearer feature)
                 if !rt_flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    log::error!("GPU error with ray tracing (Enhanced+ draws as Enhanced from now on): {text}");
+                    log::error!("GPU error with ray tracing (left out from now on): {text}");
                 }
             } else if rt_on {
                 if n < 20 || n % 1000 == 0 {
@@ -273,8 +277,8 @@ impl RtBlame {
             return self.spells.len() >= 3;
         }
         // (a resource that could not be made for want of memory, used: no fault of the
-        // ray tracing's)
-        !(memory_short && text.contains("is invalid"))
+        // ray tracing's, unless it is one of its own, "rt ...")
+        !(memory_short && text.contains("is invalid")) || text.contains("with 'rt ")
     }
 }
 
@@ -302,6 +306,15 @@ mod rt_blame_tests {
         ));
         assert!(!b.blames(true, "Out of Memory", true, t0 + Duration::from_secs(12)));
         assert!(b.blames(true, "Out of Memory", true, t0 + Duration::from_secs(25)));
+    }
+
+    #[test]
+    fn its_own_textures_without_memory_end_the_ray_tracing_at_once() {
+        let t0 = Instant::now();
+        let mut b = RtBlame::default();
+        assert!(!b.blames(true, "Out of Memory", true, t0));
+        let invalid = "In Texture::create_view     Texture with 'rt filter' label is invalid";
+        assert!(b.blames(false, invalid, true, t0));
     }
 
     #[test]

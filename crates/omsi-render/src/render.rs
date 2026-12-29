@@ -151,8 +151,6 @@ impl ExposureLog {
     }
 }
 
-pub(crate) use transient::half_to_f32;
-
 impl Renderer {
     /// Whether the street-scale light (the wide occlusion and the bounced light) is on: the
     /// setting's, or as the chip allows (`RenderOptions::street_light`).
@@ -190,6 +188,10 @@ impl Renderer {
         let mut changed = i.visible != visible;
         for (k, a) in i.slot_alpha.iter_mut().enumerate() {
             let requested = slot_alpha.get(k).copied().unwrap_or(1.0);
+            // Every material keeps full opacity. Most traffic slots stay there.
+            if requested == 1.0 && *a == 1.0 {
+                continue;
+            }
             let v = i
                 .materials
                 .get(k)
@@ -226,7 +228,7 @@ impl Renderer {
     /// `angle::compile`: on this thread's stack the D3D compiler overflowed it). With it,
     /// whether the device reported an error while it was built (a resource the card had no
     /// memory for, left invalid: see `rebuild_in_place`).
-    pub(crate) fn rebuilt_checked(&self, options: RenderOptions) -> (Renderer, Option<String>) {
+    fn rebuilt_checked(&self, options: RenderOptions) -> (Option<Renderer>, Option<String>) {
         let (device, queue, name, format) = (
             self.device.clone(),
             self.queue.clone(),
@@ -243,20 +245,25 @@ impl Renderer {
             let memory = pollster::block_on(memory.pop());
             (renderer, memory, validation)
         };
-        let (renderer, memory, validation) =
+        let (built, memory, validation) =
             if cfg!(windows) && gl_backend() && self.adapter_name.contains("ANGLE") {
                 angle::compile(&self.device, build)
             } else {
                 build()
             };
-        if memory.is_some() {
+        let (renderer, build_err) =
+            built.map_or_else(|e| (None, Some(format!("{e:#}"))), |r| (Some(r), None));
+        if memory.is_some() || build_err.is_some() {
             crate::pipelines::errors::note_out_of_memory();
-            renderer
-                .errors
+            let errors = renderer.as_ref().map_or(&self.errors, |r| &r.errors);
+            errors
                 .out_of_memory
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let error = memory.or(validation).map(|e| gpu_error_text(&e));
+        let error = memory
+            .or(validation)
+            .map(|e| gpu_error_text(&e))
+            .or(build_err);
         #[cfg(test)]
         let error = error.or_else(|| {
             REBUILDS.set(REBUILDS.get() + 1);
@@ -271,7 +278,7 @@ impl Renderer {
     /// Rebuild without the ray tracing after a GPU error while it was on (see `rt_error`).
     pub(crate) fn fall_back_without_ray_tracing(&mut self, scene: &mut Scene) {
         log::error!(
-            "ray tracing failed on {}; Enhanced+ draws as Enhanced from now on",
+            "ray tracing failed on {}; it is left out from now on",
             self.adapter_name
         );
         let options = RenderOptions {
@@ -408,7 +415,9 @@ impl Renderer {
         let _ = wait_gpu(&self.device, None);
         let ceiling_before = ceiling();
         let (built, error) = self.rebuilt_checked(options);
-        let shadows_short = built.options.shadow_size < options.shadow_size;
+        let shadows_short = built
+            .as_ref()
+            .is_some_and(|b| b.options.shadow_size < options.shadow_size);
         self.take_over(scene, built, upscaler);
         // What the old renderer still held (its shadow maps, its pipelines' resources) is
         // gone now: a build that the card could not give all its memory to - an error, or
@@ -489,47 +498,6 @@ impl Renderer {
         scene.shadow_bind_group = None;
         scene.precip_bind_group = None;
         scene.sky_bind_group = None;
-    }
-
-    /// `built` in the place of this renderer, with what goes on from the old one.
-    fn take_over(
-        &mut self,
-        scene: &mut Scene,
-        built: Renderer,
-        upscaler: Option<temporal::Runtime>,
-    ) {
-        let adapter = self.adapter.clone();
-        let nightmap_glow = self.nightmap_glow;
-        let (mesh_pages, frame_generation) = (self.mesh_pages, self.frame_generation.take());
-        let (upscaler_retry, upscaler_retried) = (self.upscaler_retry, self.upscaler_retried);
-        let rejected = self.errors.rejected.get();
-        let pending_oom = self
-            .errors
-            .out_of_memory
-            .load(std::sync::atomic::Ordering::Relaxed);
-        *self = Renderer {
-            adapter,
-            mesh_pages,
-            temporal_kept: upscaler,
-            frame_generation,
-            nightmap_glow,
-            upscaler_retry,
-            upscaler_retried,
-            ..built
-        };
-        self.errors.rejected.set(rejected);
-        if pending_oom {
-            self.errors
-                .out_of_memory
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        scene.dirty = true;
-        scene.model_buf = None;
-        scene.params_buf = None;
-        scene.camera_bind_group = None;
-        scene.shadow_bind_group = None;
-        scene.precip_bind_group = None;
-        self.remake_sky_bind_group(scene);
     }
 
     /// Strength of the soft glow around nightmap-lit surfaces (0 = off). Set by the game each
@@ -621,9 +589,10 @@ impl Renderer {
         }
         self.temporal_forget();
         let views = rig.views(camera, width, height);
-        // all three panels have the same size: they share the size-keyed targets
-        let pw = panel_width(width);
-        if self.targets.triple_targets.as_ref().map(|t| t.0) != Some((width, height)) {
+        // all panels have the same size: they share the size-keyed targets
+        let pw = rig.panel_width(width);
+        let made = self.targets.triple_targets.as_ref();
+        if made.map(|t| (t.0, t.1.len())) != Some(((width, height), views.len())) {
             let targets = views
                 .iter()
                 .map(|v| {
@@ -681,9 +650,11 @@ impl Renderer {
         let overlays = std::mem::take(&mut scene.overlays);
         let overlay_res = std::mem::take(&mut scene.overlay_res);
         let env_heading = self.env_heading.replace(Some(camera.yaw));
-        // Centre meters exposure and updates shared lighting once. All panels
+        // The main panel meters exposure and updates shared lighting once. All panels
         // then use that same exposure and sun shadow atlas.
-        for (turn, i) in [1, 0, 2].into_iter().enumerate() {
+        let main = rig.layout.main();
+        let sides = (0..views.len()).filter(|i| *i != main);
+        for (turn, i) in std::iter::once(main).chain(sides).enumerate() {
             let view = self.targets.triple_targets.as_ref().unwrap().1[i].0.clone();
             self.swap_triple_culling(i);
             self.render_inner(
@@ -765,21 +736,25 @@ impl Renderer {
     /// Eye-specific positions make the menu fuse into one virtual panel.
     pub fn render_xr_ui(
         &self,
-        scene: &Scene,
+        scene: &mut Scene,
         eyes: &[wgpu::TextureView; 2],
         desktop_size: (u32, u32),
         eye_size: (u32, u32),
-        menu_range: std::ops::Range<usize>,
-        menu_transforms: [Mat4; 2],
+        panels: &[usize],
+        dimmed: bool,
+        panel_transforms: [Mat4; 2],
         cursor_overlay: Option<usize>,
         tooltip_overlay: Option<usize>,
         cursor_transforms: [Option<Mat4>; 2],
         navigator: Option<(TextureId, [Mat4; 2])>,
     ) {
-        let Some(menu) = scene.overlays.get(menu_range) else {
-            return;
-        };
-        if menu.is_empty() && cursor_transforms.iter().all(Option::is_none) && navigator.is_none() {
+        let panels: Vec<_> = panels
+            .iter()
+            .filter_map(|i| scene.overlays.get(*i))
+            .collect();
+        if panels.is_empty() && cursor_transforms.iter().all(Option::is_none) && navigator.is_none()
+        {
+            scene.xr_ui_res.clear();
             return;
         }
         let (w, h) = (desktop_size.0.max(1) as f32, desktop_size.1.max(1) as f32);
@@ -791,32 +766,7 @@ impl Renderer {
                 uniform[index * 4..index * 4 + 4].copy_from_slice(&corner.to_array());
             }
             uniform[16] = scene.premultiplied.contains(id) as u8 as f32;
-            let buffer = buffer_init(
-                &self.device,
-                &self.queue,
-                Some("OpenXR menu rectangle"),
-                bytemuck::cast_slice(&uniform),
-                wgpu::BufferUsages::UNIFORM,
-            );
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("OpenXR menu rectangle"),
-                layout: &self.overlay_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&texture.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sky.sky_sampler),
-                    },
-                ],
-            });
-            Some((buffer, group))
+            Some(((*id, texture.generation), uniform))
         };
         let mut prepared = [Vec::new(), Vec::new()];
         for eye in 0..2 {
@@ -832,10 +782,11 @@ impl Renderer {
                     prepared[eye].push(item);
                 }
             }
-            for (index, (id, rect)) in menu.iter().enumerate() {
-                // The first rectangle dims the view. Every other rectangle is
-                // projected from the same menu plane in world space.
-                let transform = if index == 0
+            for (index, (id, rect)) in panels.iter().enumerate() {
+                // An open menu's first rectangle dims the view. Every other rectangle
+                // is projected from the same plane in world space.
+                let transform = if dimmed
+                    && index == 0
                     && rect[0] <= 0.0
                     && rect[1] <= 0.0
                     && rect[2] >= w
@@ -843,7 +794,7 @@ impl Renderer {
                 {
                     Mat4::IDENTITY
                 } else {
-                    menu_transforms[eye]
+                    panel_transforms[eye]
                 };
                 let x0 = rect[0] / w * 2.0 - 1.0;
                 let y0 = 1.0 - rect[1] / h * 2.0;
@@ -894,12 +845,15 @@ impl Renderer {
                 }
             }
         }
+        let first_eye = prepared[0].len();
+        self.keep_xr_ui(scene, prepared.concat());
+        let (left, right) = scene.xr_ui_res.split_at(first_eye);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("OpenXR menu"),
             });
-        for (eye, target) in eyes.iter().enumerate() {
+        for (quads, target) in [left, right].into_iter().zip(eyes) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("OpenXR menu"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -917,12 +871,57 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.xr_ui_pipeline);
-            for (_, group) in &prepared[eye] {
+            for (_, _, group, _) in quads {
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..6, 0..1);
             }
         }
         self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// The headset's rectangles, kept from frame to frame as `prepare_overlays` keeps the window's.
+    fn keep_xr_ui(&self, scene: &mut Scene, quads: Vec<((TextureId, u64), [f32; 20])>) {
+        scene.xr_ui_res.truncate(quads.len());
+        for (k, (key, uniform)) in quads.into_iter().enumerate() {
+            if let Some((_, buffer, _, last)) = scene.xr_ui_res.get_mut(k).filter(|q| q.0 == key) {
+                if *last != uniform {
+                    self.queue
+                        .write_buffer(buffer, 0, bytemuck::cast_slice(&uniform));
+                    *last = uniform;
+                }
+                continue;
+            }
+            let buffer = buffer_init(
+                &self.device,
+                &self.queue,
+                Some("OpenXR menu rectangle"),
+                bytemuck::cast_slice(&uniform),
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("OpenXR menu rectangle"),
+                layout: &self.overlay_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&scene.textures[key.0].view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sky.sky_sampler),
+                    },
+                ],
+            });
+            let quad = (key, buffer, group, uniform);
+            match scene.xr_ui_res.get_mut(k) {
+                Some(slot) => *slot = quad,
+                None => scene.xr_ui_res.push(quad),
+            }
+        }
     }
 
     pub(crate) fn prepare_overlays(&self, scene: &mut Scene, full_w: u32, full_h: u32) {
@@ -1037,7 +1036,13 @@ impl Renderer {
             projection,
             second_eye,
             main_view,
+            cull_candidates: if with_overlays {
+                None
+            } else {
+                self.cull_restrict.clone()
+            },
         };
+        scene.near_ranges = crate::pipelines::scene::details_trees(&self.options);
         let f = self.begin_frame(scene, env, args, &mut clock);
         let sh = self.plan_shadow_cache(scene, &f);
         let (vp_mat, cu, probe_redraw) = self.frame_uniforms(scene, &f, &sh, &mut clock);
@@ -1045,11 +1050,7 @@ impl Renderer {
         // casters of each cascade, the depth prepass and the main pass. The list is built
         // and uploaded before any pass is encoded.
         clock.stage(self, "setup", "mirror.setup");
-        let mut shadow_list: Vec<u32> = Vec::new();
-        let mut shadow_batches = self.plan_shadow_casters(scene, &f, &sh, &mut shadow_list);
-        clock.stage(self, "shadow items", "mirror.shadow items");
-        let visible = self.cull_view(scene, &f, &mut clock);
-        let mut plan = self.batch_draws(scene, &f, &visible, Vec::new());
+        let (visible, mut plan, shadow_batches) = self.plan_draws(scene, &f, &sh, &mut clock);
         if plan.ground.active() {
             // (the frame's uniform was written with the flag off: the base is lit from the ground picture)
             let flag = 1.0f32;
@@ -1059,13 +1060,6 @@ impl Renderer {
                 bytemuck::bytes_of(&flag),
             );
         }
-        // (the shadow casters' entries after the passes' own: the main pass's batches keep
-        // their places in the list while only the shadows change, and its bundles are kept)
-        let at = plan.list.len() as u32;
-        for b in shadow_batches.iter_mut().flatten() {
-            b.instances = b.instances.start + at..b.instances.end + at;
-        }
-        plan.list.extend_from_slice(&shadow_list);
         self.count_draws(
             scene,
             with_overlays,
@@ -1080,48 +1074,54 @@ impl Renderer {
         clock.stage(self, "upload", "mirror.upload");
         let mirror_queries =
             self.plan_mirror_queries(scene, &f, &plan, camera, projection.is_none());
-        let main_bundles = self.record_main_bundles(scene, &f, &plan);
-        clock.stage(self, "bundles", "mirror.bundles");
-        // three command buffers, finished side by side (see below): the shadow maps, the
-        // depth prepass with the ambient occlusion, and the picture itself
-        let mut shadow_encoder =
+        // A mirror generally reads existing shadow maps and has no depth prepass.
+        // Keep mesh uploads and skinning before the first colour part in every case.
+        let shadow_work = sh.draw_shadows
+            || sh.precip.is_some()
+            || !f.lamp_shadows.is_empty()
+            || !self.pending_skin.borrow().is_empty();
+        let depth_work =
+            f.prepass_on || plan.ground.active() || f.enhanced_sky || f.rt_frame || probe_redraw;
+        let make = |label| {
             self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("shadow maps"),
-                });
-        self.flush_pending_meshes(scene, &mut shadow_encoder);
-        let mut enc = Encoders {
-            shadow: shadow_encoder,
-            prepass: self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("depth prepass"),
-                }),
-            picture: self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("picture"),
-                }),
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
         };
-        self.encode_shadow_maps(&mut enc.shadow, scene, &sh, &shadow_batches, &mut timers);
-        self.encode_lamp_shadows(&mut enc.shadow, scene, &f, &shadow_batches, &mut timers);
-        self.encode_precip_map(&mut enc.shadow, scene, &sh, &shadow_batches, &mut timers);
+        let mut enc = Encoders {
+            shadow: (shadow_work || f.lead_view && !depth_work).then(|| make("shadow maps")),
+            prepass: depth_work.then(|| make("depth prepass")),
+            picture: make("picture"),
+        };
+        // Still run pass setup for cache invalidation when no drawing is due.
+        let shadow = enc
+            .shadow
+            .as_mut()
+            .or(enc.prepass.as_mut())
+            .unwrap_or(&mut enc.picture);
+        self.flush_pending_meshes(scene, shadow);
+        self.encode_shadow_maps(shadow, scene, &sh, &shadow_batches, &mut timers);
+        self.encode_lamp_shadows(shadow, scene, &f, &shadow_batches, &mut timers);
+        self.encode_precip_map(shadow, scene, &sh, &shadow_batches, &mut timers);
+        let depth = enc
+            .prepass
+            .as_mut()
+            .or(enc.shadow.as_mut())
+            .unwrap_or(&mut enc.picture);
         let prepass_batches = if self.shares_prepass_depth(&f, &plan) {
             plan.prefill_batches()
         } else {
             &plan.prepass_batches
         };
-        self.encode_depth_prepass(&mut enc.prepass, scene, &f, prepass_batches, &mut timers);
+        self.encode_depth_prepass(depth, scene, &f, prepass_batches, &mut timers);
         if plan.ground.active() {
-            self.encode_ground(&mut enc.prepass, scene, &plan.ground, &mut timers);
+            self.encode_ground(depth, scene, &plan.ground, &mut timers);
         }
-        self.encode_glare_sight(&mut enc.prepass, scene, &f, vp_mat, &mut timers);
+        self.encode_glare_sight(depth, scene, &f, vp_mat, &mut timers);
         if f.enhanced && f.lead_view && f.prepass_on && self.device_lost().is_none() {
             if let (Some(s), Some(ao)) = (self.tone.lamp_sight.as_mut(), self.targets.ao.as_ref()) {
                 s.encode(
                     &self.device,
                     &self.queue,
-                    &mut enc.prepass,
+                    depth,
                     &ao.depth_view,
                     vp_mat,
                     f.ro,
@@ -1130,16 +1130,17 @@ impl Renderer {
             }
         }
         if f.rt_frame {
-            self.encode_ray_tracing(
-                &mut enc.prepass,
-                scene,
-                timers.set.as_ref(),
-                &mut timers.timed,
-            );
+            self.encode_rt_whole_depth(depth, scene, &f, &plan, &mut timers);
+            self.encode_ray_tracing(depth, scene, timers.set.as_ref(), &mut timers.timed);
         }
-        self.encode_sky_cube(&mut enc.prepass, scene, &f, probe_redraw, &mut timers);
-        self.encode_clouds(&mut enc.prepass, scene, &f, vp_mat, &mut timers);
-        self.encode_probe(&mut enc.prepass, scene, probe_redraw, &mut timers);
+        self.encode_sky_cube(depth, scene, &f, probe_redraw, &mut timers);
+        self.encode_clouds(depth, scene, &f, vp_mat, &mut timers);
+        self.encode_probe(depth, scene, probe_redraw, &mut timers);
+        self.encode_vol_march(depth, scene, &f, vp_mat, &mut timers);
+        let early_shadow = self.finish_shadow_early(&mut enc, &f, &plan);
+        clock.stage(self, "encode", "mirror.encode");
+        let main_bundles = self.record_main_bundles(scene, &f, &mut plan);
+        clock.stage(self, "bundles", "mirror.bundles");
         let mut main_parts = self.encode_main_pass(
             &mut enc.picture,
             scene,
@@ -1152,13 +1153,19 @@ impl Renderer {
         // Turning the recorded passes into Metal commands is the costliest CPU step of a
         // frame (wgpu checks every draw): the shadow maps, the prepass, the main pass and
         // the passes after it are finished side by side on helper threads and this one.
-        let big =
-            shadow_batches.iter().map(|b| b.len()).sum::<usize>() + plan.prepass_batches.len() > 64
-                || !main_parts.is_empty()
-                || (!cfg!(any(target_os = "macos", target_os = "ios")) && main_bundles.len() >= 2);
+        let split_mirror = f.secondary() && !main_parts.is_empty() && !f.env.main_split;
+        let big = split_mirror
+            || !f.secondary()
+                && (shadow_batches.iter().map(|b| b.len()).sum::<usize>()
+                    + plan.prepass_batches.len()
+                    > 64
+                    || !main_parts.is_empty()
+                    || (!cfg!(any(target_os = "macos", target_os = "ios"))
+                        && plan.main_batches.len() >= 500));
         // Keep post work in the existing command buffer on GL, where the
         // backend replays the buffers serially through its context.
-        if big && !gl_backend() && !f.env.no_post_split {
+        let post = f.masked_frame || f.scaled || f.temporal_frame || f.glass_on;
+        if big && post && !split_mirror && !gl_backend() && !f.env.no_post_split {
             let rest = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1172,14 +1179,23 @@ impl Renderer {
         self.encode_temporal_glass_mask(&mut enc.picture, scene, &f, &plan);
         self.encode_temporal_late_motion(&mut enc.picture, scene, &f, &plan);
         self.encode_temporal_mask(&mut enc.picture, scene, &f, &plan);
-        self.encode_rain_film(&mut enc.picture, scene, &f, &plan, puddles_on);
+        self.encode_rain_film(&mut enc.picture, scene, &f, &plan, puddles_on, &mut timers);
         self.encode_classic_present(&mut enc.picture, scene, &f, puddles_on);
         if f.enhanced {
             self.encode_post(&mut enc.picture, scene, &f, puddles_on, &mut timers);
         }
-        self.encode_upscale(&mut enc.picture, scene, &f, &mut timers);
+        self.encode_upscale(&mut enc.picture, scene, &f, &plan, &mut timers);
         clock.stage(self, "encode", "mirror.encode");
-        self.finish_and_submit(enc, main_parts, big, with_overlays, &mut clock, timers);
+        self.finish_and_submit(
+            enc,
+            early_shadow,
+            main_parts,
+            big,
+            with_overlays,
+            split_mirror || f.pool(self.encoding_pool.as_ref()).is_some(),
+            &mut clock,
+            timers,
+        );
         self.resolve_mirror_queries(scene, &f, camera, mirror_queries);
         // the picture is on the queue now: the upscaler brings it up into the window, the HUD after
         if let Some(frame) = self.temporal_pending.take().filter(|_| f.temporal_frame) {

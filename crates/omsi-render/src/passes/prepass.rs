@@ -19,6 +19,7 @@ impl Renderer {
             // Depth-only, temporal and Enhanced views do not always run SSAO.
             // Its uniform is read only by the SSAO/blur passes below.
             if ao_on {
+                let ao = self.targets.ao.as_ref().unwrap();
                 let proj = f.projection.unwrap_or_else(|| {
                     Mat4::perspective_rh(
                         camera.fov_deg.to_radians(),
@@ -32,10 +33,15 @@ impl Renderer {
                     params: [
                         1.0,
                         1.4,
-                        width.div_ceil(2) as f32,
-                        height.div_ceil(2) as f32,
+                        width.div_ceil(ao.divisor) as f32,
+                        height.div_ceil(ao.divisor) as f32,
                     ],
-                    shift: [proj.z_axis.x, proj.z_axis.y, 0.0, 0.0],
+                    shift: [
+                        proj.z_axis.x,
+                        proj.z_axis.y,
+                        (ao.divisor / ao.depth_div) as f32,
+                        ao.samples as f32,
+                    ],
                     wide: if f.enhanced_frame {
                         occlusion_tuning(self.street_light())
                     } else {
@@ -49,7 +55,11 @@ impl Renderer {
                         } else {
                             0.0
                         },
-                        0.0,
+                        occlusion_reach(if f.enhanced_frame {
+                            enhanced_weather_fog(f.lighting)
+                        } else {
+                            0.0
+                        }),
                         0.0,
                         0.0,
                     ],
@@ -174,8 +184,8 @@ impl Renderer {
         probe_redraw: bool,
         timers: &mut PassTimers,
     ) {
-        let (enhanced, lead_view) = (f.enhanced, f.lead_view);
-        if !(enhanced && (lead_view || probe_redraw)) {
+        let lead_view = f.lead_view;
+        if !(f.enhanced_sky && (lead_view || probe_redraw)) {
             return;
         }
         let (Some(probe), Some(sky_bg)) = (self.tone.probe.as_mut(), scene.sky_bind_group.as_ref())
@@ -326,4 +336,10 @@ impl Renderer {
             }
         }
     }
+}
+
+/// How far (m) the ambient occlusion is worked out: ssao.wgsl fades it out by 450 m, and a fog of
+/// extinction `fog` hides all but a 150th of what is `5 / fog` away.
+pub(crate) fn occlusion_reach(fog: f32) -> f32 {
+    (5.0 / fog.max(1e-6)).min(450.0)
 }

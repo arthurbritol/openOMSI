@@ -47,7 +47,9 @@ pub fn world_info(args: &LanConfig) -> omsi_net::WorldInfo {
         map: args.map.replace('\\', "/"),
         date: date_of(&clock),
         time: clock.time,
-        weather: args.weather.clone().unwrap_or_default().replace('\\', "/"),
+        // (a weather the player saved is on this computer only: its values are told)
+        weather: omsi_content::own_weather::told(args.weather.as_deref().unwrap_or_default())
+            .replace('\\', "/"),
         season: args.season.clone().unwrap_or_default(),
     }
 }
@@ -76,7 +78,12 @@ pub fn start(args: &LanConfig, host: &dyn LanHost) -> Option<LanSession> {
             } else {
                 (*port, false)
             };
-            match LanSession::host(p, &player_name(args), world, try_next) {
+            let host = if args.hide_address {
+                LanSession::host_hidden
+            } else {
+                LanSession::host
+            };
+            match host(p, &player_name(args), world, try_next) {
                 Ok(mut s) => {
                     if args.server {
                         s.tell_strangers_the_session();
@@ -98,47 +105,57 @@ pub fn start(args: &LanConfig, host: &dyn LanHost) -> Option<LanSession> {
             }
         }
         (None, Some(target)) => {
-            // a server's address (https://…, a trycloudflare name): over a WebSocket
-            let direct = match omsi_net::ws::ws_url(target) {
-                Some(url) => match ws_join_target(&url) {
-                    Ok(local) => {
+            if let Some(s) = crate::gateway::relay_target(target).and_then(|udp| {
+                crate::join::over_udp(&udp, &player_name(args), world.clone(), &planned, None)
+            }) {
+                crate::gateway::joined_over_udp(target);
+                ask_server_offers(target, offers_session);
+                Some(s)
+            } else {
+                // a server's address (https://…, a trycloudflare name): over a WebSocket
+                let direct = match omsi_net::ws::ws_url(target) {
+                    Some(url) => match ws_join_target(&url) {
+                        Ok(local) => {
+                            ask_server_offers(target, offers_session);
+                            local
+                        }
+                        Err(e) => {
+                            log::warn!("LAN: cannot reach '{target}': {e}");
+                            write_failure(&format!("cannot reach '{target}': {e}"));
+                            return None;
+                        }
+                    },
+                    // (an address over UDP: a server there answers at its web port too; a code
+                    // or a search has nobody to ask)
+                    None => {
                         ask_server_offers(target, offers_session);
-                        local
+                        target.clone()
                     }
+                };
+                match crate::join::connect(
+                    target,
+                    &direct,
+                    args.lan_ws_fallback.as_deref(),
+                    &player_name(args),
+                    world,
+                    &planned,
+                    crate::join::answer_wait(target, HOST_ANSWER_WAIT),
+                ) {
+                    Ok(s) => Some(s),
                     Err(e) => {
-                        log::warn!("LAN: cannot reach '{target}': {e}");
-                        write_failure(&format!("cannot reach '{target}': {e}"));
-                        return None;
+                        log::warn!("LAN: cannot join '{target}': {e}");
+                        write_failure(&format!("cannot join '{target}': {e}"));
+                        None
                     }
-                },
-                // (an address over UDP: a server there answers at its web port too; a code
-                // or a search has nobody to ask)
-                None => {
-                    ask_server_offers(target, offers_session);
-                    target.clone()
-                }
-            };
-            match crate::join::connect(
-                target,
-                &direct,
-                args.lan_ws_fallback.as_deref(),
-                &player_name(args),
-                world,
-                &planned,
-                HOST_ANSWER_WAIT,
-            ) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    log::warn!("LAN: cannot join '{target}': {e}");
-                    write_failure(&format!("cannot join '{target}': {e}"));
-                    None
                 }
             }
         }
         _ => None,
     };
     let mut session = session?;
-    if let Some(c) = session.code() {
+    if session.hidden {
+        log::info!("LAN: streamer mode: others join with a short code, through the tunnel only");
+    } else if let Some(c) = session.code() {
         log::info!(
             "LAN: other players join with the code {}  (or by an address: {})",
             c.encode(),
@@ -173,35 +190,81 @@ pub fn start(args: &LanConfig, host: &dyn LanHost) -> Option<LanSession> {
                 .map(|t| omsi_net::ws::ws_url(t).is_none())
                 .unwrap_or(false)
         {
-            if let Some(url) = omsi_net::SessionCode::decode(args.lan_join.as_deref().unwrap_or(""))
-                .ok()
-                .and_then(|c| omsi_net::bridge::lookup_tunnel(c.session))
+            if let Ok(code) = omsi_net::SessionCode::decode(args.lan_join.as_deref().unwrap_or(""))
             {
-                log::info!(
-                    "LAN: no answer at the code's addresses; through the host's tunnel {url}"
-                );
-                if let Some(ws) = omsi_net::ws::ws_url(&url) {
-                    match ws_join_target(&ws).and_then(|local| {
+                log::info!("LAN: no answer at the code's addresses; looking for the host's tunnel");
+                // (the newest signed post; a dead one is passed over while the host replaces
+                // it, and the connection finds a later replacement by itself)
+                const LOOKING: &str = "Looking for the host on the internet. If its session has ended, ask for a new code.";
+                session.warnings.push(LOOKING.into());
+                write_status(&session, &Default::default(), None);
+                let mut last_udp_tick = Instant::now();
+                let joined = crate::join::through_tunnel(
+                    || omsi_net::bridge::lookup_tunnel(code.session),
+                    |url| {
+                        // (UDP first: over a WebSocket one lost packet holds up all behind it)
+                        if let Some(udp) = crate::gateway::relay_target(url) {
+                            match crate::join::over_udp(
+                                &udp,
+                                &player_name(args),
+                                world_info(args),
+                                &planned,
+                                Some(code.session),
+                            ) {
+                                Some(s) => return Ok(s),
+                                None => {
+                                    log::info!("LAN: no answer over UDP at {udp}; through {url}")
+                                }
+                            }
+                        }
+                        let ws = omsi_net::ws::ws_url(url).ok_or("not a tunnel address")?;
+                        let local = crate::gateway::ws_join_target_with(
+                            &ws,
+                            Some(crate::gateway::tunnel_refresh(code.session)),
+                        )?;
                         LanSession::join(
                             &local,
                             &player_name(args),
                             world_info(args),
                             Duration::from_secs(3),
                         )
-                    }) {
-                        Ok(mut s2) => {
-                            let t1 = Instant::now();
-                            while t1.elapsed() < WELCOME_WAIT * 2
-                                && !s2.connected
-                                && s2.rejected.is_none()
-                            {
-                                s2.tick(0.02, &planned);
-                                std::thread::sleep(Duration::from_millis(20));
+                        .map(|s| s.of_session(code.session))
+                    },
+                    |wait| {
+                        // (the UDP session goes on meanwhile: when the host answers there, or
+                        // turns the player away, the tunnel is not waited for any longer)
+                        let until = Instant::now() + wait;
+                        loop {
+                            // A zero wait must still receive any queued UDP answer. Count
+                            // time spent in the relay lookup or tunnel handshake as well.
+                            let now = Instant::now();
+                            session.tick(now.duration_since(last_udp_tick).as_secs_f32(), &planned);
+                            last_udp_tick = now;
+                            if session.welcome.is_some() || session.rejected.is_some() {
+                                return false;
                             }
-                            session = s2;
+                            let remaining = until.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return true;
+                            }
+                            std::thread::sleep(remaining.min(Duration::from_millis(20)));
                         }
-                        Err(e) => log::warn!("LAN: the tunnel {url} did not answer: {e}"),
+                    },
+                );
+                session.warnings.retain(|w| w != LOOKING);
+                match joined {
+                    Ok(mut s2) => {
+                        let t1 = Instant::now();
+                        while t1.elapsed() < WELCOME_WAIT * 2
+                            && !s2.connected
+                            && s2.rejected.is_none()
+                        {
+                            s2.tick(0.02, &planned);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        session = s2;
                     }
+                    Err(e) => log::warn!("LAN: not through a tunnel: {e}"),
                 }
             }
         }
@@ -224,6 +287,7 @@ pub fn start(args: &LanConfig, host: &dyn LanHost) -> Option<LanSession> {
             ..Default::default()
         };
         open_public_gateway(&session, info, 0, true);
+        crate::short_code::keep(&session);
         host.publish_vehicles(Vec::new());
     }
     write_status(&session, &Default::default(), None);
@@ -233,12 +297,14 @@ pub fn start(args: &LanConfig, host: &dyn LanHost) -> Option<LanSession> {
 /// A joining game the server sent or turned away: the reason, once (the game then ends and the
 /// launcher shows "Disconnected from the server" with it). None for a host, or while it may play.
 pub fn turned_away(lan: &LanSession) -> Option<String> {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let why = lan
         .turned_away
         .clone()
         .filter(|_| lan.role == Role::Client)?;
-    if SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if lan
+        .turned_away_told
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
         return None;
     }
     log::warn!("{LEFT_SERVER}{why}");
@@ -255,6 +321,7 @@ fn mod_source(args: &LanConfig) -> crate::mods::ModSource {
         map: args.map.clone(),
         bus: args.bus.clone(),
         weather: args.weather.clone(),
+        whole_map: args.server,
     }
 }
 
@@ -314,7 +381,7 @@ pub fn share_mods(args: &mut LanConfig, lan: &mut LanSession) -> Option<crate::m
                 // (joined by code or address, straight over UDP: the host's tunnel when it
                 // answers, else its own web port, whose WebSockets carry the mods' TCP too)
                 match crate::gateway::mods_tunnel(host, session) {
-                    Some(tcp_url) => match omsi_net::ws::tcp_forward(&tcp_url) {
+                    Some((tcp_url, route)) => match omsi_net::ws::tcp_forward_route(route) {
                         Ok(local) => {
                             log::info!(
                                 "LAN mods: the host's TCP port is out of reach; through {tcp_url}"
@@ -387,15 +454,27 @@ pub fn share_mods(args: &mut LanConfig, lan: &mut LanSession) -> Option<crate::m
             args.map = map;
             match result {
                 Ok(r) => {
-                    let text = if r.fetched > 0 {
+                    let mut text = if r.fetched > 0 {
                         format!(
                             "Host's mods: {} files ({:.0} MB) fetched (kept for the next join)",
                             r.fetched,
                             r.bytes as f64 / 1e6
                         )
-                    } else {
+                    } else if let Some(map) = &r.lacks_map {
+                        format!(
+                            "Host's mods: {map} is not installed here, install that map to meet the others"
+                        )
+                    } else if r.left_out.is_empty() {
                         "Host's mods: everything the host uses is installed here".to_string()
+                    } else {
+                        "Host's mods: nothing fetched".to_string()
                     };
+                    if !r.left_out.is_empty() {
+                        text.push_str(&format!(
+                            "; {} folders this map uses are missing here and too big to send: install the whole map",
+                            r.left_out.len()
+                        ));
+                    }
                     note(lan, text);
                     let mine = world_info(args);
                     lan.set_world(mine);

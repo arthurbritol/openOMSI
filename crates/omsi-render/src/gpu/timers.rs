@@ -239,7 +239,10 @@ pub(crate) fn run_parts<T: Send>(
     };
     pool.in_place_scope(|s| {
         let work = &work;
-        for _ in 1..n {
+        // A helper drains the shared queue, so one per worker is enough even when
+        // culling splits a city into dozens of parts. The caller also drains it.
+        let helpers = (n - 1).min(pool.current_num_threads());
+        for _ in 0..helpers {
             s.spawn(move |_| work());
         }
         work();
@@ -362,6 +365,10 @@ fn per_frame(per_picture_ms: f64, mirrors: u64, windows: u64) -> Option<f64> {
 impl Renderer {
     /// Take in the pass times of the last timed frame once its readback has arrived.
     pub(crate) fn collect_gpu_timers(&mut self) {
+        // (and the sun's sight for its glow, read back as the timers are)
+        if let Some(s) = self.sun_sight.as_mut() {
+            s.collect(&self.device, &self.queue);
+        }
         let period = self.queue.get_timestamp_period() as f64;
         let mut encoder = None;
         for t in self.gpu_timers.iter_mut().flatten() {

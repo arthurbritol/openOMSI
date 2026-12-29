@@ -24,13 +24,16 @@ fn a_bay_whose_places_a_neighbour_took_still_gets_one_person() {
     let places = [DVec3::new(2.0, 0.0, 0.0), DVec3::new(4.0, 0.0, 0.0)];
     bay(&mut h, 1, &places);
     bay(&mut h, 2, &places);
-    assert!(h.take_spot_with(1, |_, q| Some(q)).is_some());
-    assert!(h.take_spot_with(1, |_, q| Some(q)).is_some());
-    assert!(h.take_spot_with(1, |_, q| Some(q)).is_none(), "its own places are all taken");
+    assert!(h.take_spot_with(1, Carry::None, |_, q| Some(q)).is_some());
+    assert!(h.take_spot_with(1, Carry::None, |_, q| Some(q)).is_some());
+    assert!(
+        h.take_spot_with(1, Carry::None, |_, q| Some(q)).is_none(),
+        "its own places are all taken"
+    );
     // the bay next to it shares both places, yet its line's bus has somebody waiting
-    assert!(h.take_spot_with(2, |_, q| Some(q)).is_some());
+    assert!(h.take_spot_with(2, Carry::None, |_, q| Some(q)).is_some());
     // but only one: nobody else stands in one another
-    assert!(h.take_spot_with(2, |_, q| Some(q)).is_none());
+    assert!(h.take_spot_with(2, Carry::None, |_, q| Some(q)).is_none());
 }
 
 #[test]
@@ -42,8 +45,12 @@ fn a_free_place_is_still_preferred_to_a_shared_one() {
         2,
         &[DVec3::new(2.0, 0.0, 0.0), DVec3::new(9.0, 0.0, 0.0)],
     );
-    assert_eq!(h.take_spot_with(1, |_, q| Some(q)), Some(0));
-    assert_eq!(h.take_spot_with(2, |_, q| Some(q)), Some(1), "the place nobody stands at");
+    assert_eq!(h.take_spot_with(1, Carry::None, |_, q| Some(q)), Some(0));
+    assert_eq!(
+        h.take_spot_with(2, Carry::None, |_, q| Some(q)),
+        Some(1),
+        "the place nobody stands at"
+    );
 }
 
 #[test]
@@ -53,8 +60,10 @@ fn a_shared_place_is_taken_beside_the_one_somebody_stands_at() {
     bay(&mut h, 1, &places);
     bay(&mut h, 2, &places);
     bay(&mut h, 3, &places);
-    let k1 = h.take_spot_with(1, |_, q| Some(q)).unwrap();
-    let k2 = h.take_spot_with(2, |_, q| Some(q)).expect("the second bay gets somebody");
+    let k1 = h.take_spot_with(1, Carry::None, |_, q| Some(q)).unwrap();
+    let k2 = h
+        .take_spot_with(2, Carry::None, |_, q| Some(q))
+        .expect("the second bay gets somebody");
     let a = h.stops[&1].spots[k1].pos;
     let b = h.stops[&2].spots[k2].pos;
     assert!(
@@ -62,11 +71,12 @@ fn a_shared_place_is_taken_beside_the_one_somebody_stands_at() {
         "nobody stands in one another: {a:?} {b:?}"
     );
     // the third bay too, off both
-    let k3 = h.take_spot_with(3, |_, q| Some(q)).expect("the third bay gets somebody");
+    let k3 = h
+        .take_spot_with(3, Carry::None, |_, q| Some(q))
+        .expect("the third bay gets somebody");
     let c = h.stops[&3].spots[k3].pos;
     assert!((c - a).truncate().length() >= 0.4 && (c - b).truncate().length() >= 0.4);
 }
-
 
 #[test]
 fn shared_fallback_offset_is_restored_when_place_is_freed() {
@@ -75,20 +85,23 @@ fn shared_fallback_offset_is_restored_when_place_is_freed() {
     bay(&mut h, 1, &[base]);
     bay(&mut h, 2, &[base]);
 
-    let _neighbor = h.take_spot_with(1, |_, q| Some(q)).unwrap();
-    let k = h.take_spot_with(2, |_, q| Some(q)).expect("the other bay gets a fallback place");
+    let _neighbor = h.take_spot_with(1, Carry::None, |_, q| Some(q)).unwrap();
+    let k = h
+        .take_spot_with(2, Carry::None, |_, q| Some(q))
+        .expect("the other bay gets a fallback place");
     let first_assignment = h.stops[&2].spots[k].pos;
     assert!((first_assignment - base).truncate().length() >= 0.4);
 
     h.free_spot(2, k);
     assert_eq!(h.stops[&2].spots[k].pos, base);
 
-    let k = h.take_spot_with(2, |_, q| Some(q)).expect("the next passenger can reuse the fallback");
+    let k = h
+        .take_spot_with(2, Carry::None, |_, q| Some(q))
+        .expect("the next passenger can reuse the fallback");
     assert_eq!(h.stops[&2].spots[k].pos, first_assignment);
     h.free_spot(2, k);
     assert_eq!(h.stops[&2].spots[k].pos, base);
 }
-
 
 #[test]
 fn fallback_declines_unverified_platform_edges_and_shelter_walls() {
@@ -129,9 +142,27 @@ fn a_fallback_blocked_in_every_direction_leaves_the_bay_empty() {
     let base = DVec3::new(2.0, 0.0, 0.0);
     bay(&mut h, 1, &[base]);
     bay(&mut h, 2, &[base]);
-    assert!(h.take_spot_with(1, |_, q| Some(q)).is_some());
-    assert!(h.take_spot_with(2, |_, _| None).is_none());
+    assert!(h.take_spot_with(1, Carry::None, |_, q| Some(q)).is_some());
+    assert!(h.take_spot_with(2, Carry::None, |_, _| None).is_none());
     // nothing was moved or reserved by the declined placement
     assert_eq!(h.stops[&2].spots[0].pos, base);
     assert!(!h.stops[&2].taken[0]);
+}
+
+#[test]
+fn shared_bay_does_not_place_a_passenger_in_a_neighbours_pram() {
+    let (mut h, _) = brt_tests::setup("shared-pram", None);
+    let base = DVec3::ZERO;
+    bay(&mut h, 1, &[base]);
+    bay(&mut h, 2, &[base]);
+    let taken = h.take_spot(1, Carry::None).unwrap();
+    h.people[0].carry = Carry::Pram;
+    let passenger = h.pax_mut(0).unwrap();
+    passenger.stop = Some(1);
+    passenger.spot = Some(taken);
+    passenger.target_yaw = std::f64::consts::FRAC_PI_2;
+    let k = h.take_spot_with(2, Carry::None, |_, q| Some(q)).unwrap();
+    let spot = &h.stops[&2].spots[k];
+    assert!(!h.tight_spot(None, Carry::None, spot));
+    assert!(spot.pos.x < 0.5);
 }

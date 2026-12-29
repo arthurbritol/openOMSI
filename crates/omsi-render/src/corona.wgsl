@@ -84,16 +84,17 @@ const SIDE_GLOW: f32 = 0.07;
 
 @vertex
 fn vs_main(in: CoronaIn) -> CoronaOut {
-    return corona_vertex(in, 1.0, false);
+    return corona_vertex(in, in.iid, 1.0, false);
 }
 
 @vertex
 fn vs_enhanced(in: CoronaIn) -> CoronaOut {
     let compact = (u32(in.extra.z + 0.5) & VEHICLE_LAMP) != 0u;
-    return corona_vertex(in, glare_scale(compact), true);
+    return corona_vertex(in, in.iid, glare_scale(compact), true);
 }
 
-fn corona_vertex(in: CoronaIn, glare: f32, enhanced: bool) -> CoronaOut {
+// (`iid` read in the entry point: only there does naga add DX12's first instance to it)
+fn corona_vertex(in: CoronaIn, iid: u32, glare: f32, enhanced: bool) -> CoronaOut {
     var out: CoronaOut;
     let corners = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
     let c = corners[in.vid % 6u];
@@ -124,7 +125,7 @@ fn corona_vertex(in: CoronaIn, glare: f32, enhanced: bool) -> CoronaOut {
             sout.clip.z = nearer.z / nearer.w * sout.clip.w;
         }
         sout.uv = c * 0.5 + 0.5;
-        let a = min(in.color.a, 1.0);
+        let a = in.color.a;
         sout.color = vec4<f32>(in.color.rgb, a);
         // Omsi.exe lets a puff sink on into the road, which cuts it off in a straight line
         // (under a wheel's spray: bright bands across the road); here it fades out over
@@ -151,7 +152,7 @@ fn corona_vertex(in: CoronaIn, glare: f32, enhanced: bool) -> CoronaOut {
             let inner = in.extra.x;
             let outer = in.dir.w;
             let ang = acos(clamp(dot(axis, vdir), -1.0, 1.0));
-            var from_side = select(0.0, 1.0, ang > inner);
+            var from_side = 0.5;
             if (outer > inner + 0.0001) {
                 from_side = clamp((ang - inner) / (outer - inner), 0.0, 1.0);
             }
@@ -199,7 +200,7 @@ fn corona_vertex(in: CoronaIn, glare: f32, enhanced: bool) -> CoronaOut {
         // seen from the side it shows, from within its inner cone the glow does instead,
         // and from behind (2..3 rad off its axis) it fades out
         let ang = acos(clamp(dot(axis, vdir), -1.0, 1.0));
-        var from_side = select(0.0, 1.0, ang > inner);
+        var from_side = 0.5;
         if (outer > inner + 0.0001) {
             from_side = clamp((ang - inner) / (outer - inner), 0.0, 1.0);
         }
@@ -237,7 +238,8 @@ fn corona_vertex(in: CoronaIn, glare: f32, enhanced: bool) -> CoronaOut {
         let ang = acos(clamp(dot(normalize(in.dir.xyz), view_dir), -1.0, 1.0));
         let outer = acos(clamp(in.dir.w, -1.0, 1.0));
         let inner = select(0.0, acos(clamp(in.extra.x, -1.0, 1.0)), in.extra.x >= -1.0);
-        let k = clamp((outer - ang) / max(outer - inner, 0.0001), 0.0, 1.0);
+        // (equal cones: Omsi.exe's interpolation, 0x7f0aa0, gives the mean at every angle)
+        let k = select(clamp((outer - ang) / max(outer - inner, 0.0001), 0.0, 1.0), 0.5, outer - inner < 0.0001);
         if (enhanced) {
             // (smoothly into the cone, and a trace of it outside, in front of the lamp)
             let front = clamp(1.0 - (ang - outer) / 0.6, 0.0, 1.0) * select(0.0, 1.0, ang < 1.65);
@@ -331,7 +333,7 @@ fn corona_vertex(in: CoronaIn, glare: f32, enhanced: bool) -> CoronaOut {
     if (!streak && !flake && glare > 1.0) {
         let sight_size = textureDimensions(t_glare_sight);
         if (sight_size.x > 1u) {
-            let at = vec2<i32>(i32(in.iid % GLARE_SIGHT_ROW), i32(in.iid / GLARE_SIGHT_ROW));
+            let at = vec2<i32>(i32(iid % GLARE_SIGHT_ROW), i32(iid / GLARE_SIGHT_ROW));
             brightness = brightness * textureLoad(t_glare_sight, at, 0).r;
             // (in front of all but the nearest centimetres: the reversed depth's near end)
             out.clip.z = out.clip.w * 0.99999;
@@ -340,6 +342,11 @@ fn corona_vertex(in: CoronaIn, glare: f32, enhanced: bool) -> CoronaOut {
             let nearer = camera.view_proj * vec4<f32>(wp + view_dir * push, 1.0);
             out.clip.z = nearer.z / nearer.w * out.clip.w;
         }
+    }
+    // the sun's glow (parameter bit 32, lighting/sun_glow.rs): Omsi.exe draws it with the
+    // depth test off, over the whole picture - whether the sun is in sight is decided apart
+    if ((u32(in.extra.z + 0.5) & 32u) != 0u) {
+        out.clip.z = out.clip.w * 0.99999;
     }
     out.uv = c * 0.5 + 0.5;
     out.color = vec4<f32>(in.color.rgb, brightness);
@@ -518,7 +525,7 @@ fn fs_enhanced(in: CoronaOut) -> @location(0) vec4<f32> {
         // takes the core's HDR peak for the halo)
         let halo = vec3<f32>(tail) * max(lit, vec3<f32>(0.25)) * in.color.a * scale;
         let soft = vec3<f32>(0.9) * (vec3<f32>(1.0) - exp(-halo / vec3<f32>(0.9)));
-        var light = in.color.rgb * (shape * in.color.a * scale + soft);
+        var light = in.color.rgb * shape * in.color.a * scale;
         if (compact) {
             // (a vehicle lamp's glow held to a few times white: bright enough that the glow
             // pass gives it a small halo, not so bright that a tail lamp floods the screen)
@@ -536,14 +543,16 @@ fn fs_enhanced(in: CoronaOut) -> @location(0) vec4<f32> {
         let sprite_px = 1.0 / max(px_round, 1e-4);
         let small = 1.0 - smoothstep(3.0, 8.0, sprite_px);
         if (small > 0.0) {
-            let s = max(0.42, 0.75 * px_round);
+            let s = max(0.3, 0.75 * px_round);
             let bell = exp(-0.5 * r * r / (s * s)) * (1.0 - smoothstep(1.0 - px_round, 1.0, r));
             let point = in.color.rgb * max(lit, vec3<f32>(0.25)) * in.color.a * scale;
             let top = max(point.r, max(point.g, point.b));
             let spot = point * (3.0 / max(top, 3.0)) * bell;
             light = mix(light, spot, small);
         }
-        return vec4<f32>(light, 1.0);
+        // (the glare stays round the far lamp's spot too: without it the spot was a disc with
+        // a hard edge, #5385)
+        return vec4<f32>(light + in.color.rgb * soft, 1.0);
     }
     return vec4<f32>(in.color.rgb * shape * in.color.a * scale, 1.0);
 }

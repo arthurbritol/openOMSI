@@ -28,11 +28,26 @@ The host's game runs the world for everybody: the traffic, the timetable buses, 
    Press **Copy code** and send it to your friends.
    In the game, `Esc` → **Copy server code** copies it too.
 
-A session code looks like `OMSI-7Q4K-2M9X-HD3P-R8TZ-KC5W-NB6E`. It has no look-alike characters, so it can be read out loud.
+A session code looks like `OPENOMSI-K7M4P2`. Your friends type only what comes after `OPENOMSI-`. It has no look-alike characters, so it can be read out loud, and it ends with your game.
+If the service that keeps the short codes does not answer, you get a long one instead (`OMSI-7Q4K-2M9X-HD3P-R8TZ-KC5W-NB6E`), which works the same way. For a friend whose game does not know short codes yet, the launcher has **Copy code for older versions** beside the short code.
 While the host is reachable only on the local network, the page says *Getting ready for friends on the internet...*.
 Once the tunnel is up it says *Friends can join from anywhere*.
 
 > **Note:** As the host, your game receives your players' driver names, network addresses, chat and voice. You decide what you keep of it, such as logs and bans.
+
+### Streamer mode
+
+An ordinary session code, short or long, leads to your address, so do not show it on a stream. With **Streamer mode**
+switched on before you host (in the game *Options → Interface*, in the launcher *Settings → Online*):
+
+- Your viewers join with an even shorter code such as `OPENOMSI-K7M4`. They type only the last four characters.
+- The code appears on your [stream overlay](DRIVING.md#on-your-stream), in the game's information lines
+  and in the launcher once your game can be reached from the internet. It ends with your game.
+- Nothing leads to your address: it is in no code and is published nowhere. Everybody comes in through the
+  [tunnel](#connections-and-firewall), which can add a little delay.
+
+A service at `tunnels.openomsi.org` keeps which session a short code stands for, and no address.
+Streamer mode is for Windows, Linux and Mac only: a phone cannot open the tunnel.
 
 ### Limit the buses
 
@@ -54,7 +69,7 @@ When the host quits, the session ends for everybody.
 
 1. Get the session code from the host.
 2. On the **Drive** page, press **Join friends**.
-3. Paste the whole code and press **Confirm session**.
+3. Paste the whole code, or type what comes after `OPENOMSI-`, and press **Confirm session**.
    The launcher checks the code and asks the host's game for the session details.
 4. Choose your bus on the **Drive** page.
    The map, date, time and weather are the host's. The Drive bar shows them.
@@ -209,15 +224,23 @@ How it works in play:
 
 A player on foot can ride in another player's bus. To ask for a door, stand within 3.2 m of an entry point outside a bus (or an exit point inside the bus you ride) and press `Ctrl+Alt+S`. The request goes to the bus's owner, or to the host for an AI bus. The key is **Passenger: request entry / exit** in **Controls**.
 
+### Encryption
+
+Positions, chat and voice are encrypted between each player and the host, whichever way the connection goes: the data with ChaCha20-Poly1305, after an X25519 agreement that the host signs with Ed25519. The host can read them: its game runs the session. [The relay's page](RELAY.md#how-a-session-is-encrypted) says how it works and where its limits are.
+
+A game without this encryption cannot join, and is told to update.
+
 ### The host's mods
 
-What the host's session uses beyond the OMSI 2 folder itself is offered to joining players: its map, bus, objects, splines, AI vehicles and people from the content folder or archives.
+**A game you host never sends its map.** Every player installs the map before joining; the HUD says which map is missing.
 
-- A joining game downloads what it lacks before it loads the map, and keeps it for next time.
+A player who has the map and lacks a few things it uses (objects, splines, AI vehicles, people from the host's content folder or archives) gets them from the host:
+
+- At most 50 MB, the smallest folders first. What does not fit is left out, and the game asks to install the whole map.
+- A joining game downloads them before it loads the map, and keeps them for next time.
 - Each file is checked against a SHA-256 hash.
-- Maps installed directly into the OMSI 2 folder are not passed on: every player needs them installed.
+- A dedicated server passes its map on only when its owner sets [`share_maps = 1`](SERVER.md#sharing-the-map).
 - A big add-on map takes the host a while to list after it starts. A joining game waits for it.
-- If the map is not installed and not offered, the HUD says which map is missing.
 
 The downloads travel encrypted and are stored sealed in `~/.openomsi/lan-store`. They are meant for playing the session, not for keeping. Copying them out of the game's folders gives unreadable files.
 This is obfuscation, not a lock: the decryption runs on your own computer.
@@ -232,6 +255,7 @@ A server can suggest plugins of the openOMSI plugin catalog. When you select it 
 
 A server with `accept_uploads = 1` (the default) takes the bus of a player who joins with one it lacks, and passes it on to everybody.
 A session a player hosts does the same.
+To keep your bus to yourself, turn off **Share my bus with other players** (launcher: Settings, Online; in the game: the options list). The others then see a stand-in, or their own copy if they have the same bus.
 
 - Only what your game actually loaded for that bus is sent: the variant and paint you drive, the shared folders it points into, the fonts of its displays.
 - Stock OMSI 2 content is never sent. Programs, libraries and plugins are refused.
@@ -239,16 +263,58 @@ A session a player hosts does the same.
 - Other players fetch it when your bus first comes into view (*Downloading another player's bus: 40%*). Meanwhile they see a grey box of its size.
 - Nothing is written into anybody's `Vehicles` folder.
 
+### Collisions between players
+
+Players' buses pass through each other unless both players turn on *Settings → Interface →
+Collisions with other players* (in the launcher: *General → Online*). It is off at first. Two
+players who both have it on can crash into each other: both buses take the damage and the push of
+any other collision. Only the driver who ran into the other loses points for it, in the personnel
+file and the trip's report; two that meet head on both do. The bus that was run into is damaged more
+than the one that ran into it; two that meet head on are damaged alike. Players who leave it off are
+never hit.
+
+- **Nobody can hit you at first**: for 10 seconds after you appear, are moved to another place,
+  come back from a pause or turn the setting on, the others pass through you. The game tells you
+  when it ends.
+- Two buses that stand inside each other after that, or after a bad connection, pass through each
+  other until they are clear.
+- A bus that stands is not pushed along by one that leans on it: only a crash moves it.
+- The rear section of an articulated bus counts as well: it runs into the others, and a blow on it
+  dents that section and turns it about its joint.
+- The dents and broken glass show in the games of the two players in the crash, not yet in the
+  others'. They go when their driver has the bus repaired.
+- The two players need a version with this setting. The server or host may be older.
+
+## Sharing and paid content
+
+For players and for the authors and publishers of add-ons.
+
+**What is shared.** When you play together, the other players need your bus to see it, and sometimes a few objects of the host's map. openOMSI passes those files on for the session (the map itself only from a dedicated server with `share_maps = 1`): encrypted on the way, sealed on the disk, never written into anybody's `Vehicles` or `maps` folder. Freeware works as it always has, with nothing to set up.
+
+**What is never shared.** A vehicle or map is kept back as a whole when:
+
+- one of its models is a protected OMSI 2 mesh (`.o3d` version 7 with the protection flags), the form payware ships in;
+- its author put a marker file named `openomsi-noshare.txt` (or `noshare`, `noshare.txt`) in its folder;
+- it comes from an openOMSI publisher pack that is protected, or that says it may not be passed on.
+
+Then the other players see a stand-in, or their own copy if they bought the same add-on, and the map's players are told which map to install. A server removes such buses it kept before.
+
+**For authors and publishers.** To keep an add-on out of multiplayer sharing, ship its models protected, or put an empty `openomsi-noshare.txt` in the vehicle's or map's folder.
+
+**What this does not stop.** Payware that is not protected and has no marker looks like freeware to openOMSI and is shared; add the marker to keep it out. The server's operator can read the files players send, because the key is on the server machine. A modified open-source client can always save what it is given to render, and no open-source game can fully prevent that.
+
 ## Connections and firewall
 
-The session code carries up to three addresses of the host: a VPN address first (Hamachi `25.x.x.x`, Radmin VPN `26.x.x.x`, ZeroTier, Tailscale `100.64.0.0/10`), then the LAN address.
+A short code leads to the addresses the host has published (step 2 below). A long one carries up to three itself: a VPN address first (Hamachi `25.x.x.x`, Radmin VPN `26.x.x.x`, ZeroTier, Tailscale `100.64.0.0/10`), then the LAN address.
 The joining game tries all of them at once and keeps the one that answers.
+In [streamer mode](#streamer-mode) there are none, steps 1 and 2 below are left out on both sides, and only the tunnel is used.
 
 Over the internet, no VPN and no port forwarding is needed:
 
 1. The host asks its router to forward the port (UPnP).
 2. Both games learn their public address (STUN) and meet through a public message relay that passes only the addresses (UDP hole punching).
-3. If that fails, the joining game uses the host's free Cloudflare quick tunnel. The game downloads `cloudflared` itself the first time it hosts.
+3. If that fails, the joining game uses the host's free Cloudflare quick tunnel. The game downloads `cloudflared` itself the first time it hosts. If the quick tunnel does not answer within about a minute, the host gets a backup address (`https://p-….openomsi.net`) instead.
+   With the environment variable `OMSI_RELAY=relay.openomsi.net:27000` the host uses openOMSI's own relay first, which carries the game's UDP datagrams, and Cloudflare only when the relay does not answer. This is a test for now. A dedicated server has [a key for it](SERVER.md#relay) in its `server.cfg`. [What the relay does with your data](RELAY.md).
 
 If nothing answers within 10 seconds, the joining game gives up and says why that may be.
 
@@ -265,7 +331,7 @@ The host's firewall must let the game receive UDP on its port. On Windows, allow
 | Flag | Does |
 |---|---|
 | `--lan-host <port>` | Host a session on this UDP port. `0` takes 27015, or the next free port up to 27024. |
-| `--lan-join <where>` | Join a session. `<where>` is a session code, `ip`, `ip:port`, a host name, a bare port (a host on this machine), a web address (`https://…`, WebSocket), `openomsi` (the official server) or `auto` (search the local network). |
+| `--lan-join <where>` | Join a session. `<where>` is a session code, a short code (`OPENOMSI-K7M4P2`), `ip`, `ip:port`, a host name, a bare port (a host on this machine), a web address (`https://…`, WebSocket), `openomsi` (the official server) or `auto` (search the local network). |
 | `--lan-name <name>` | Your name as the others see it. The launcher passes your profile name. |
 | `--session-buses "<bus>;<bus>"` | The buses a session you host allows ([as above](#limit-the-buses)). |
 

@@ -7,7 +7,7 @@ mod auxiliary;
 mod fallbacks;
 mod open;
 mod timers;
-mod upscaler_device;
+pub(crate) mod upscaler_device;
 pub use auxiliary::with_auxiliary_renderer;
 pub(crate) use auxiliary::{
     AdapterBool, auxiliary_context, update_ceiling, with_auxiliary_context,
@@ -34,6 +34,10 @@ pub(crate) static CEILING: std::sync::Mutex<Option<crate::gpu_memory::Ceiling>> 
 
 pub fn ceiling() -> Option<crate::gpu_memory::Ceiling> {
     update_ceiling(|c| *c)
+}
+
+pub fn gpu_error_count() -> u64 {
+    crate::pipelines::errors::GPU_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The device runs on OpenGL (set in `Renderer::new`).
@@ -315,6 +319,11 @@ pub(crate) const ENHANCED_CAMERA_TEXTURES: [u32; 4] = [12, 14, 17, 22];
 pub(crate) fn sixteen_texture_units() -> bool {
     array_path() != ArrayPath::Storage
         && (gl_backend() || omsi_cfg::flags::OMSI_GL_TEXTURE_UNITS.is_set())
+}
+
+/// Whether this device can draw anything of Enhanced, its sky over the plain picture included.
+pub fn enhanced_possible() -> bool {
+    !sixteen_texture_units()
 }
 
 /// The camera group's entries on a device whose arrays take `path`, without the enhanced

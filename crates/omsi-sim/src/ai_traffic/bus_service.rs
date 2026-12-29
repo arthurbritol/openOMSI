@@ -114,6 +114,8 @@ pub enum ServiceFault {
 
 #[derive(Debug, Clone)]
 pub struct BusService {
+    switch: manual_doors::Switch,
+    pub(super) starter: manual_doors::Starter,
     pub stops: VecDeque<Stop>,
     pub phase: Phase,
     /// Seconds in the current phase.
@@ -149,6 +151,9 @@ pub struct BusService {
     near_d: f32,
     /// Whether it serves the front stop, once that is settled (`SKIP_DECIDE`).
     serve: Option<bool>,
+    /// The player aboard rang for the next stop (`TrafficSim::ring_for_stop`): it serves the next
+    /// one it can, whoever else wants it.
+    pub rung: bool,
     /// The trip's last station: always served.
     pub last_stop: Option<i64>,
     /// Stops the timetable has it serve in any case, and those it serves when it would be
@@ -171,6 +176,9 @@ pub struct BusService {
     moving_up: bool,
     /// The doors closing to pull up onto the berth from behind (`Phase::Closing`).
     pulling_up: bool,
+    /// Left its stop out of the bay and not back in its lane yet (`Phase::Running`): the cars
+    /// behind it go on letting it out until it is (`TrafficSim::let_ai_bus_out`).
+    pub pulling_out: bool,
     /// Pulled up from behind: the doors open again as soon as it stands at the berth.
     reboard: bool,
     /// Seconds it has been at rest on its way to the front stop (`DOCK_SPEED`).
@@ -178,6 +186,8 @@ pub struct BusService {
     /// The stops it could not serve (overshot, or could not get to): their ids in order.
     pub missed: Vec<i64>,
     pub fault: Option<ServiceFault>,
+    /// The stop (id, route index) whose bay has been fitted to the kerb (`kerb`).
+    kerb_fitted: Option<(i64, usize)>,
 }
 
 /// Docked: the origin within `DOCK_LONG` of its stop point along the lane, the body within
@@ -199,7 +209,7 @@ const UNREACHABLE_AFTER: f32 = 8.0;
 const UNREACHABLE_NEAR: f32 = 12.0;
 /// Pulling out of a bay is held for traffic only when the bus stands this far or more off
 /// the lane's middle (m): one already in line with the lane just drives.
-const ALIGNED: f32 = 0.3;
+pub(super) const ALIGNED: f32 = 0.3;
 /// Where the trip's track runs on more than this past its last stop (m, to a place to stand
 /// on the layover), the trip ends at the end of the track, not at the stop.
 const TRACK_ON: f32 = 30.0;
@@ -418,8 +428,16 @@ impl BusService {
         vehicle.set_var("schedule_active", vehicle.host.schedule_active);
     }
 
+    /// Is the map object `id` a stop this bus still has to serve, or the one it holds the
+    /// berth of (until its rear has left it)?
+    pub fn at_own_stop(&self, id: i64) -> bool {
+        self.stops.iter().any(|s| s.id == id) || self.held.is_some_and(|h| h.0.stop == id)
+    }
+
     pub fn new(stops: Vec<Stop>) -> BusService {
         BusService {
+            switch: Default::default(),
+            starter: Default::default(),
             stops: stops.into(),
             phase: Phase::Running,
             phase_t: 0.0,
@@ -434,6 +452,7 @@ impl BusService {
             terminus: String::new(),
             near_d: f32::INFINITY,
             serve: None,
+            rung: false,
             last_stop: None,
             always: Vec::new(),
             serve_early: Vec::new(),
@@ -443,10 +462,12 @@ impl BusService {
             put_out: false,
             moving_up: false,
             pulling_up: false,
+            pulling_out: false,
             reboard: false,
             rest_t: 0.0,
             missed: Vec::new(),
             fault: None,
+            kerb_fitted: None,
         }
     }
 
@@ -474,6 +495,12 @@ impl BusService {
         } else {
             0.0
         }
+    }
+
+    /// Standing with the doors shut until it is time: at a stop ahead of its departure (its
+    /// layover above all), or at the end of a trip with the next one still to come.
+    pub fn rests(&self) -> bool {
+        matches!(self.phase, Phase::Waiting | Phase::TripDone)
     }
 
     pub fn trip_done(&self) -> bool {
@@ -530,11 +557,35 @@ impl BusService {
         }
     }
 
+    /// Put on the road at `s` along the first lane of its route, for a trip that leaves its
+    /// first station `first` at `departure`: on its layover while that station is still ahead
+    /// of it, as a tour's bus driving up to its next trip is (`TrafficSim::reroute`), so it
+    /// stands there until its time; its doors stay shut until then only when it was put out
+    /// at the stop. (Put out short of the stop, it left after the 20 s of a stop with no time
+    /// of its own, ran its trip minutes early and stood them out at its next timed stop in
+    /// the road, the buses behind queued up: Porto's Casa da Música, #4348.)
+    pub fn put_on_trip(&mut self, first: Option<i64>, departure: f64, day_time: f64, s: f32) {
+        let front = self.stops.front();
+        self.layover =
+            departure > day_time && first.is_some() && front.is_some_and(|st| Some(st.id) == first);
+        self.put_out = self.layover && front.is_some_and(|st| st.ri == 0 && (st.s - s).abs() < 2.0);
+    }
+
+    /// Drops the front stop without serving it (missed, passed, left behind). A layover
+    /// belongs to the stop it was set for: kept, the bus stood out the departure of a trip's
+    /// first stop it never reached at the next stop on its way.
+    fn pass_front_stop(&mut self) -> Option<Stop> {
+        self.layover = false;
+        self.put_out = false;
+        self.stops.pop_front()
+    }
+
     /// A new trip (the tour's next, or the rest of a trip).
     pub fn restart(&mut self, stops: Vec<Stop>, layover: bool) {
         self.near_d = f32::INFINITY;
         self.serve = None;
         self.stops = stops.into();
+        self.switch = Default::default();
         self.phase = Phase::Running;
         self.phase_t = 0.0;
         self.boarding = 0.0;
@@ -550,11 +601,18 @@ impl BusService {
         self.reboard = false;
         self.rest_t = 0.0;
         self.fault = None;
+        // the new stops carry Omsi.exe's bays again: a front stop with the same id and route
+        // index would otherwise keep one unfitted and the bus climb the kerb (`kerb`)
+        self.kerb_fitted = None;
     }
 
     fn set_phase(&mut self, p: Phase) {
+        if p != Phase::Closing {
+            self.switch = Default::default();
+        }
         self.phase = p;
         self.phase_t = 0.0;
+        self.pulling_out = false;
     }
 
     /// A stop it serves whoever wants it or not: the trip's first (a layover) and last, the
@@ -567,6 +625,16 @@ impl BusService {
         last || self.layover
             || self.always.contains(&stop.id)
             || (early > EARLY_STOP_SHORT && self.serve_early.contains(&stop.id))
+    }
+
+    /// The stops it calls at on any day, early or late (see `must_serve`), and the one it
+    /// stands at already (`arrive` ends the layover of a trip's first stop).
+    pub fn stops_anyway(&self) -> Vec<i64> {
+        let sure = self.layover || self.phase != Phase::Running;
+        let front = self.stops.front().filter(|_| sure).map(|s| s.id);
+        let mut stops = self.always.clone();
+        stops.extend(front.into_iter().chain(self.last_stop));
+        stops
     }
 
     /// Whether the bus waits at its front stop for the departure time. True at the trip's
@@ -648,6 +716,7 @@ impl BusService {
                 self.stops.front().map(|s| s.id)
             );
         }
+        self.rung = false;
         let layover = std::mem::take(&mut self.layover);
         let rail = ctx
             .net
@@ -705,6 +774,71 @@ impl BusService {
         }
     }
 
+    /// Rejoin before the next conflict where possible. A long piece of road
+    /// can start at the stop and have its only meeting place at the far end.
+    fn return_length(st: &AiState, vehicle: &VehicleInstance, ctx: &Ctx) -> f32 {
+        let side = st.lateral.abs();
+        let normal = (side * 8.0).clamp(8.0, 30.0);
+        let mut room = normal;
+        // Keep the existing metre of clearance in front of the bus.
+        let nose = st.front + 1.0;
+        // Roughly 14 degrees either side of parallel.
+        const ALIGNED_COS: f32 = 0.97;
+        for &(lane, start) in ctx.way {
+            if !start.is_finite() || start >= room + nose {
+                continue;
+            }
+            let road = &ctx.net.lanes[lane];
+            let Some(conflicts) = ctx.net.crossings.get(lane) else {
+                continue;
+            };
+            for crossing in conflicts {
+                // A stop can be partway along the same spline as the junction.
+                // Skip past meetings, not the entire current spline.
+                if !crossing.at.is_finite() || start + crossing.at < 0.0 {
+                    continue;
+                }
+                let (p, heading) = road.at(crossing.at);
+                let turn = (heading - road.start_heading()).to_radians();
+                let at = if road.turn != 0 || turn.cos() < ALIGNED_COS {
+                    // Be in line before turning, not halfway round the bend.
+                    0.0
+                } else if crossing.merge {
+                    // A through lane continues up to the join.
+                    crossing.at
+                } else {
+                    // Network also records near passes. Hurrying towards a
+                    // parallel path on the far side only brings us closer to
+                    // it. Keep the usual conflict and yielding checks intact.
+                    let (q, other) = ctx.net.lanes[crossing.other].at(crossing.other_at);
+                    let (sin, cos) = (heading as f64).to_radians().sin_cos();
+                    let across = (q.x - p.x) * cos - (q.y - p.y) * sin;
+                    if across * (st.lateral.signum() as f64) < -0.05
+                        && (other - heading).to_radians().cos() > ALIGNED_COS
+                    {
+                        continue;
+                    }
+                    crossing.at - crossing.before
+                };
+                room = room.min(start + at - nose);
+            }
+        }
+        if room >= normal {
+            return normal;
+        }
+        // Peak curvature of a straight smoothstep is 6 * side / lengthÂ˛.
+        // Where the nose is already at the junction, finish the return
+        // along the route. Limit peak slope (1.5 * side / length) to 1:4.
+        let def = &vehicle.ty.def;
+        let radius = if def.inv_min_turn_radius > 0.0 {
+            def.inv_min_turn_radius.recip()
+        } else {
+            crate::ai_motion::rotation_point(def).1 / 35_f32.to_radians().tan()
+        };
+        let minimum = (6.0 * side * radius).sqrt().max(6.0 * side).max(8.0);
+        room.max(minimum).min(normal)
+    }
+
     /// Off from the stop: the next one is the front.
     fn depart(&mut self, st: &mut AiState, vehicle: &mut VehicleInstance, ctx: &Ctx) {
         let bay = self.stops.front().map(|s| s.bay).unwrap_or(0.0);
@@ -747,15 +881,9 @@ impl BusService {
         st.signal_time = 2.5;
         // out of the bay, and back in the lane before the next junction
         let lat = st.lateral;
-        if lat.abs() > 0.05 && !ctx.passing {
-            let junction = ctx
-                .way
-                .iter()
-                .find(|&&(l, dl)| dl > 0.0 && !ctx.net.crossings[l].is_empty())
-                .map(|w| (w.1 - st.front - 1.0).max(4.0));
-            let len = (lat.abs() * 8.0)
-                .clamp(8.0, 30.0)
-                .min(junction.unwrap_or(f32::MAX));
+        self.pulling_out = lat.abs() > ALIGNED;
+        if lat.is_finite() && lat.abs() > 0.05 && !ctx.passing {
+            let len = Self::return_length(st, vehicle, ctx);
             st.lateral_target = 0.0;
             st.lateral_ramp = (lat, 0.0, st.odometer, len);
         }
@@ -775,7 +903,23 @@ impl BusService {
     /// after `CLOSE_MIN` as well. A script that has the variable and never answers is waited for
     /// `CLOSE_MAX`: then, with its doors open, the bus stands (it does not drive off with
     /// people in the doorway), else it leaves - both kept as a fault.
-    fn doors_shut(&mut self, vehicle: &VehicleInstance, ctx: &Ctx) -> bool {
+    fn doors_shut(&mut self, vehicle: &mut VehicleInstance, ctx: &Ctx) -> bool {
+        if self.door_failure() {
+            return false;
+        }
+        if !self.manual_closed(vehicle) {
+            if self.phase_t >= DOORS_GIVE_UP {
+                self.switch = manual_doors::Switch::Failed;
+                log::warn!(
+                    "timetable bus {} retired after a door interlock timeout",
+                    ctx.id
+                );
+            }
+            return false;
+        }
+        if vehicle.stock_ramp_out() && self.phase_t < DOORS_GIVE_UP {
+            return false;
+        }
         if !script_answers(vehicle) {
             return self.phase_t >= CLOSE_MIN;
         }
@@ -818,7 +962,17 @@ impl BusService {
         berths: &mut Berths,
     ) -> Option<f32> {
         self.phase_t += ctx.dt;
+        if !matches!(self.starter, manual_doors::Starter::Off) {
+            let parked = self.at_stop()
+                && self.phase != Phase::Closing
+                && st.speed.abs() < 0.01
+                && self.engine_running(ctx.day_time)
+                && self.phase_t >= 3.0;
+            self.starter.step(vehicle, parked, ctx.dt);
+        }
+        self.serve_manual_doors(vehicle, st.speed);
         let here = Some(st.front);
+        self.fit_bay_to_kerb(st, vehicle, ctx);
         self.keep_berth(st, ctx, berths);
         match self.phase {
             Phase::TripDone => here,
@@ -942,7 +1096,11 @@ impl BusService {
                 }
                 here
             }
-            Phase::Running => self.approach(st, vehicle, ctx, berths),
+            Phase::Running => {
+                // (back in its lane: pulled out)
+                self.pulling_out &= st.lateral.abs() > ALIGNED;
+                self.approach(st, vehicle, ctx, berths)
+            }
         }
     }
 
@@ -1032,7 +1190,7 @@ impl BusService {
         key: Option<BerthKey>,
         why: &str,
     ) {
-        if let Some(stop) = self.stops.pop_front() {
+        if let Some(stop) = self.pass_front_stop() {
             if ctx.debug || omsi_cfg::flags::OMSI_DEBUG_STOPS.is_set() {
                 log::info!(
                     "t={:.1}: timetable bus {} missed its stop {} ({why})",
@@ -1092,7 +1250,7 @@ impl BusService {
                 if key.is_some() {
                     self.miss(vehicle, ctx, berths, key, "behind it");
                 } else {
-                    self.stops.pop_front();
+                    self.pass_front_stop();
                     self.near_d = f32::INFINITY;
                     self.serve = None;
                 }
@@ -1122,7 +1280,7 @@ impl BusService {
                 if let Some(k) = key {
                     berths.withdraw(k, ctx.id);
                 }
-                self.stops.pop_front();
+                self.pass_front_stop();
                 self.near_d = f32::INFINITY;
                 self.serve = None;
                 super::model::ibis_to_next_stop(vehicle, self.stops.len());
@@ -1174,7 +1332,7 @@ impl BusService {
                             ctx.passing
                         );
                     }
-                    self.stops.pop_front();
+                    self.pass_front_stop();
                     self.near_d = f32::INFINITY;
                     self.serve = None;
                     continue;
@@ -1264,9 +1422,13 @@ impl BusService {
         }
         // (right behind a bus at the berth it serves the stop together with it)
         let queued = berths.holder(key).is_some_and(|h| h != ctx.id) && d < SERVE_QUEUED_REACH;
+        // (a driver out of patience serves it where it stands, further back too - #4680; late
+        // as against this stop's time, the minutes lost on the way to it counted)
+        let late = ctx.day_time - stop.depart;
+        let impatient = ctx.berth.patience && self.rest_t >= queue_patience(ctx.id, late);
         if self.rest_t >= SERVE_HERE_AFTER
             && (0.0..SERVE_BEHIND_REACH).contains(&d)
-            && (queued || berths.held_long(key, ctx.time))
+            && (queued || impatient || berths.held_long(key, ctx.time))
         {
             if ctx.debug || omsi_cfg::flags::OMSI_DEBUG_STOPS.is_set() {
                 log::info!(
@@ -1276,6 +1438,8 @@ impl BusService {
                     stop.id,
                     if queued {
                         "right behind the bus at the berth"
+                    } else if impatient {
+                        "out of patience"
                     } else {
                         "the berth is taken for long"
                     }
@@ -1288,6 +1452,18 @@ impl BusService {
         }
         Some((d < STOP_REACH).then(|| (d - st.rear - QUEUE_STANDOFF).max(st.front)))
     }
+}
+
+/// How long a driver waits in the queue for a berth before serving the stop from where
+/// the bus stands, within `SERVE_BEHIND_REACH` of it (s, #4680): each driver keeps their
+/// own patience, 20-90 s, the same at every stop, and a late bus has less - a third of it
+/// when four minutes late or more. `delay`: how late it is (s) as against the stop's time.
+pub fn queue_patience(id: u64, delay: f64) -> f32 {
+    let mut h = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x4680;
+    h ^= h >> 29;
+    let own = 20.0 + 70.0 * (h % 1000) as f32 / 999.0;
+    let late = ((delay as f32 - 60.0) / 180.0).clamp(0.0, 1.0);
+    own * (1.0 - late * 2.0 / 3.0)
 }
 
 /// How far before a station's point a vehicle stops with its origin, as Omsi.exe measures
@@ -1305,5 +1481,8 @@ pub fn stop_shift(ty: &crate::VehicleType, rail: bool) -> f32 {
     half - hold
 }
 
+pub mod given;
+pub(crate) mod kerb;
+pub(super) mod manual_doors;
 #[cfg(test)]
 mod tests;

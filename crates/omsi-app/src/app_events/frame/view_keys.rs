@@ -24,17 +24,37 @@ pub(super) fn view_keys(mut cx: ViewKeysCx, dt: f32) {
     aim_flashlight(&mut cx, size);
     // looking around and zooming work in every view, not only the free camera
     crate::app_impl::sync_view_look(cx.view.cam, cx.view.view, cx.player.player.as_ref());
-    zoom_hold_keys(&mut cx, dt);
+    let pressed: Vec<i32> = cx
+        .input
+        .keys
+        .iter()
+        .filter_map(|k| crate::keys::dik_code(*k))
+        .collect();
+    let chord = omsi_content::input::chord(
+        cx.input.keys.contains(&KeyCode::ShiftLeft) || cx.input.keys.contains(&KeyCode::ShiftRight),
+        cx.input.keys.contains(&KeyCode::ControlLeft)
+            || cx.input.keys.contains(&KeyCode::ControlRight),
+        cx.input.keys.contains(&KeyCode::AltLeft) || cx.input.keys.contains(&KeyCode::AltRight),
+    );
+    zoom_hold_keys(&mut cx, &pressed, chord, dt);
     if cx.player.player.is_some() && *cx.view.view != "free" {
         // looking around with the keyboard: Alt + I/J/K/L (the plain letters
         // belong to the bus - L is the headlights in Inputs/keyboard.cfg)
         let step = 60.0 * dt;
         let ctrl_alt = mirror_keys(&mut cx, dt);
-        // a controller's look buttons (Settings → Controllers: view_look_*)
+        // the look keys and a controller's look buttons (view_look_*)
+        let [left, right, up, down] = [
+            "view_look_left",
+            "view_look_right",
+            "view_look_up",
+            "view_look_down",
+        ]
+        .map(|a| game_key_held(&cx, a, &pressed, chord));
+        let pad = cx.input.pad_look;
         cx.view.cam.look.0 +=
-            step * 1.5 * (cx.input.pad_look[1] as i32 - cx.input.pad_look[0] as i32) as f32;
+            step * 1.5 * ((pad[1] || right) as i32 - (pad[0] || left) as i32) as f32;
         cx.view.cam.look.1 = (cx.view.cam.look.1
-            + step * 0.7 * (cx.input.pad_look[2] as i32 - cx.input.pad_look[3] as i32) as f32)
+            + step * 0.7 * ((pad[2] || up) as i32 - (pad[3] || down) as i32) as f32)
             .clamp(-85.0, 85.0);
         // with a wheel steering and the setting off, the arrow keys look around (a glance;
         // in OMSI they switch the cameras with a wheel as without one, the default, #2164)
@@ -167,19 +187,6 @@ pub(super) fn view_keys(mut cx: ViewKeysCx, dt: f32) {
         // of their own, #701) and, outside, the numpad's + and - while no key binding uses
         // them (OMSI's own file has the kickdown and a door on them: the outside camera
         // zoomed whenever they were pressed, #2469, #2322)
-        let pressed: Vec<i32> = cx
-            .input
-            .keys
-            .iter()
-            .filter_map(|k| crate::keys::dik_code(*k))
-            .collect();
-        let chord = omsi_content::input::chord(
-            cx.input.keys.contains(&KeyCode::ShiftLeft)
-                || cx.input.keys.contains(&KeyCode::ShiftRight),
-            cx.input.keys.contains(&KeyCode::ControlLeft)
-                || cx.input.keys.contains(&KeyCode::ControlRight),
-            cx.input.keys.contains(&KeyCode::AltLeft) || cx.input.keys.contains(&KeyCode::AltRight),
-        );
         let bus_keys = cx
             .player
             .player
@@ -206,6 +213,8 @@ pub(super) fn view_keys(mut cx: ViewKeysCx, dt: f32) {
             12,
             74,
         );
+        let zoom_in = zoom_in || cx.input.pad_zoom[0];
+        let zoom_out = zoom_out || cx.input.pad_zoom[1];
         if matches!(cx.view.view.as_str(), "driver" | "pax") {
             if zoom_in {
                 crate::app_impl::zoom_view(cx.view.cam, cx.view.view, 3.0 * dt);
@@ -216,11 +225,12 @@ pub(super) fn view_keys(mut cx: ViewKeysCx, dt: f32) {
         }
         // W/S and the wheel pull the outside camera in and out
         if *cx.view.view == "outside" {
+            let orbit = cx.view.cam.orbit_dist(cx.player.player.as_ref());
             if zoom_in || pad_in {
-                cx.view.cam.orbit = (cx.view.cam.orbit - 12.0 * dt).max(ORBIT_MIN);
+                cx.view.cam.orbit = Some((orbit - 12.0 * dt).max(ORBIT_MIN));
             }
             if zoom_out || pad_out {
-                cx.view.cam.orbit = (cx.view.cam.orbit + 12.0 * dt).min(ORBIT_MAX);
+                cx.view.cam.orbit = Some((orbit + 12.0 * dt).min(ORBIT_MAX));
             }
         }
         // Home held recentres the view - unless keyboard.cfg gives it a job (the
@@ -234,7 +244,7 @@ pub(super) fn view_keys(mut cx: ViewKeysCx, dt: f32) {
                 .any(|b| Some(b.scan_code) == crate::keys::dik_code(KeyCode::Home))
         {
             cx.view.cam.look = (0.0, 0.0);
-            cx.view.cam.orbit = ORBIT_DEFAULT;
+            cx.view.cam.orbit = None;
             cx.view.cam.view_zoom.remove(cx.view.view.as_str());
             cx.view.cam.f1_reset = None;
         }
@@ -242,7 +252,93 @@ pub(super) fn view_keys(mut cx: ViewKeysCx, dt: f32) {
     if *cx.view.view != "free" {
         cx.view.cam.ego = false;
     }
+    if *cx.view.view != "free" || cx.view.cam.ego {
+        cx.view.cam.follow = None;
+    }
+    ride_with_the_bus(&mut cx);
+    follow_the_vehicle(&mut cx);
     free_camera(&mut cx, dt);
+}
+
+/// While the free camera's keys work the bus (#1779), the camera rides with it (#633): it
+/// keeps its place and its direction relative to the bus, so the player drives from the
+/// view they set up instead of watching the bus leave it. Flying on its own again (the
+/// keys back to the camera, another view) it stays where it is.
+fn ride_with_the_bus(cx: &mut ViewKeysCx) {
+    let riding = *cx.view.view == "free"
+        && cx.input.camera_keys_off
+        && !cx.view.cam.ego
+        && cx.view.cam.follow.is_none()
+        && !cx.input.touch.enabled;
+    let sim = cx.player.player.as_ref().map(pose_of);
+    let cam = cx.view.camera.as_mut();
+    let moved = ride_frame(
+        &mut cx.view.cam.free_ride,
+        sim,
+        riding,
+        cam.as_ref().map(|c| (c.position, c.yaw)),
+    );
+    if let (Some(cam), Some(m)) = (cam, moved) {
+        (cam.position, cam.yaw) = m;
+    }
+}
+
+/// The free camera goes with the AI vehicle followed (`ViewState::follow`), and still turns
+/// and flies about it.
+fn follow_the_vehicle(cx: &mut ViewKeysCx) {
+    let following = cx.view.cam.follow.is_some();
+    let ride = &mut cx.view.cam.follow_ride;
+    if let Some(cam) = cx.view.camera.as_mut() {
+        if let Some(m) = ride_frame(ride, None, following, Some((cam.position, cam.yaw))) {
+            (cam.position, cam.yaw) = m;
+        }
+    }
+}
+
+/// One frame of the ride: the camera `cam` carried from the bus of the frame before to
+/// the bus as this frame draws it, between its last two ticks (`ride.drawn`; `sim`, the
+/// simulation's pose, only without one). The simulation's pose moves only when a tick
+/// comes, and a camera following it would stand, then jump, while the bus glides.
+fn ride_frame(
+    ride: &mut crate::app::FreeRide,
+    sim: Option<crate::app::BusPose>,
+    riding: bool,
+    cam: Option<(glam::DVec3, f32)>,
+) -> Option<(glam::DVec3, f32)> {
+    let bus = ride.drawn.take().or(sim).filter(|_| riding);
+    // (another bus - the player switched, or the bus was replaced - starts the ride anew
+    // from where the switch put the camera)
+    let moved = match (bus, ride.last, cam) {
+        (Some(now), Some(before), Some((p, y))) if now.0 == before.0 => {
+            Some(ride_along(p, y, (before.1, before.2), (now.1, now.2)))
+        }
+        _ => None,
+    };
+    ride.last = bus;
+    moved
+}
+
+pub(super) fn pose_of(p: &crate::player::Player) -> crate::app::BusPose {
+    (p.uid, p.vehicle.position, p.vehicle.heading)
+}
+
+/// A camera at `pos` looking along `yaw` (degrees, clockwise from north) carried along
+/// with a bus going from `from` to `to` (place, heading): turned about the bus as the bus
+/// turned, and moved as it moved.
+fn ride_along(
+    pos: glam::DVec3,
+    yaw: f32,
+    from: (glam::DVec3, f64),
+    to: (glam::DVec3, f64),
+) -> (glam::DVec3, f32) {
+    let turn = (to.1 - from.1).to_radians();
+    let (s, c) = turn.sin_cos();
+    let rel = pos - from.0;
+    let turned = glam::DVec3::new(rel.x * c + rel.y * s, -rel.x * s + rel.y * c, rel.z);
+    (
+        to.0 + turned,
+        (yaw as f64 + (to.1 - from.1)).rem_euclid(360.0) as f32,
+    )
 }
 
 fn aim_flashlight(cx: &mut ViewKeysCx, size: Option<(u32, u32)>) {
@@ -270,37 +366,23 @@ fn aim_flashlight(cx: &mut ViewKeysCx, size: Option<(u32, u32)>) {
     };
 }
 
-fn zoom_hold_keys(cx: &mut ViewKeysCx, dt: f32) {
-    let pressed: Vec<i32> = cx
-        .input
-        .keys
-        .iter()
-        .filter_map(|k| crate::keys::dik_code(*k))
-        .collect();
-    let chord = omsi_content::input::chord(
-        cx.input.keys.contains(&KeyCode::ShiftLeft) || cx.input.keys.contains(&KeyCode::ShiftRight),
-        cx.input.keys.contains(&KeyCode::ControlLeft)
-            || cx.input.keys.contains(&KeyCode::ControlRight),
-        cx.input.keys.contains(&KeyCode::AltLeft) || cx.input.keys.contains(&KeyCode::AltRight),
-    );
-    let bus_keys = cx
-        .player
-        .player
-        .as_ref()
-        .map(|p| p.bindings.as_slice())
-        .unwrap_or_default();
-    let held = cx.input.pad_zoom_hold
-        || zoom_keys(
-            "view_zoom_hold",
-            &pressed,
-            chord,
-            &cx.input.game_keys,
-            bus_keys,
-            &cx.input.own_keys,
-            0,
-            0,
-        )
-        .0;
+/// Whether a [game] key of `action`, which has none of its own accord, is held.
+fn game_key_held(cx: &ViewKeysCx, action: &str, pressed: &[i32], chord: i32) -> bool {
+    zoom_keys(
+        action,
+        pressed,
+        chord,
+        &cx.input.game_keys,
+        &[],
+        &cx.input.own_keys,
+        0,
+        0,
+    )
+    .0
+}
+
+fn zoom_hold_keys(cx: &mut ViewKeysCx, pressed: &[i32], chord: i32, dt: f32) {
+    let held = cx.input.pad_zoom[2] || game_key_held(cx, "view_zoom_hold", pressed, chord);
     cx.view.cam.zoom_hold.step(
         held,
         cx.common.settings.zoom_hold_amount,
@@ -597,7 +679,88 @@ fn free_camera(cx: &mut ViewKeysCx, dt: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{glance_back, zoom_keys};
+    use super::{glance_back, ride_along, ride_frame, zoom_keys};
+
+    #[test]
+    fn the_free_camera_rides_along_keeping_its_place_by_the_bus() {
+        use glam::DVec3;
+        // a camera 10 m to the left of a bus heading north, looking at it (east)
+        let (pos, yaw) = (DVec3::new(-10.0, 0.0, 3.0), 90.0);
+        // the bus drives 20 m north and turns right to face east
+        let (p, y) = ride_along(
+            pos,
+            yaw,
+            (DVec3::ZERO, 0.0),
+            (DVec3::new(0.0, 20.0, 0.0), 90.0),
+        );
+        // now 10 m to its left is north of it, and the camera looks south at it
+        assert!((p - DVec3::new(0.0, 30.0, 3.0)).length() < 1e-9, "{p:?}");
+        assert!((y - 180.0).abs() < 1e-4, "{y}");
+        // standing still nothing moves
+        let (p, y) = ride_along(pos, yaw, (DVec3::ONE, 45.0), (DVec3::ONE, 45.0));
+        assert!((p - pos).length() < 1e-12 && (y - 90.0).abs() < 1e-4);
+    }
+
+    /// Above the tick rate the camera follows the bus as each frame draws it, between its
+    /// ticks: it keeps its place by the bus every frame instead of standing still and then
+    /// jumping when a tick comes (#633).
+    #[test]
+    fn the_riding_camera_follows_the_drawn_bus_between_ticks() {
+        use glam::DVec3;
+        let mut ride = crate::app::FreeRide::default();
+        let (mut cam, side) = (
+            (DVec3::new(-10.0, 0.0, 3.0), 90.0),
+            DVec3::new(-10.0, 0.0, 3.0),
+        );
+        // a bus going north at 12 m/s, ticked at 50 Hz and drawn at 200 FPS: each tick the
+        // simulation's pose moves 0.24 m, each frame the drawn one 0.06 m
+        for frame in 0..40 {
+            let t = frame as f64 / 200.0;
+            let sim = (
+                1,
+                DVec3::new(0.0, 12.0 * (t * 50.0).floor() / 50.0, 0.0),
+                0.0,
+            );
+            ride.drawn = Some((1, DVec3::new(0.0, 12.0 * t, 0.0), 0.0));
+            if let Some(m) = ride_frame(&mut ride, Some(sim), true, Some(cam)) {
+                cam = m;
+            }
+            let off = cam.0 - DVec3::new(0.0, 12.0 * t, 0.0);
+            assert!((off - side).length() < 1e-9, "frame {frame}: {off:?}");
+        }
+        // without a drawn pose (a paused game) it follows the simulation's
+        let sim = (1, DVec3::new(0.0, 100.0, 0.0), 0.0);
+        let m = ride_frame(&mut ride, Some(sim), true, Some(cam)).unwrap();
+        assert!((m.0 - DVec3::new(-10.0, 100.0, 3.0)).length() < 1e-9);
+        // not riding, it stays and forgets the bus
+        assert!(ride_frame(&mut ride, Some(sim), false, Some(m)).is_none() && ride.last.is_none());
+    }
+
+    /// Switching to another bus while riding: the camera stays where the switch put it,
+    /// beside the new bus, and rides on with that bus from there (#633).
+    #[test]
+    fn switching_buses_starts_the_ride_anew() {
+        use glam::DVec3;
+        let mut ride = crate::app::FreeRide::default();
+        let a = |y: f64| (1, DVec3::new(0.0, y, 0.0), 0.0);
+        // riding with bus 1 going north
+        let cam = (DVec3::new(-10.0, 0.0, 3.0), 90.0);
+        assert!(ride_frame(&mut ride, Some(a(0.0)), true, Some(cam)).is_none());
+        let cam = ride_frame(&mut ride, Some(a(1.0)), true, Some(cam)).unwrap();
+        // the switch puts the camera beside bus 2, 2 km away and heading east
+        let b = |x: f64| (2, DVec3::new(2000.0 + x, 500.0, 0.0), 90.0);
+        let beside = (DVec3::new(2000.0, 510.0, 3.0), 180.0);
+        assert!(ride_frame(&mut ride, Some(b(0.0)), true, Some(beside)).is_none());
+        assert_eq!(ride.last, Some(b(0.0)), "the new bus remembered");
+        // and from there it rides with bus 2 only
+        let m = ride_frame(&mut ride, Some(b(5.0)), true, Some(beside)).unwrap();
+        assert!(
+            (m.0 - DVec3::new(2005.0, 510.0, 3.0)).length() < 1e-9,
+            "{m:?}"
+        );
+        assert!((m.1 - 180.0).abs() < 1e-4);
+        assert!((cam.0 - DVec3::new(-10.0, 1.0, 3.0)).length() < 1e-9);
+    }
 
     /// Let go, the glance comes back to the road; with `arrow_look_stays` it stays (#3007).
     #[test]
@@ -689,6 +852,49 @@ mod tests {
     }
 
     #[test]
+    fn f4_with_a_bus_keeps_mouse_look_and_movement_in_the_free_camera() {
+        use winit::keyboard::KeyCode;
+
+        let mut app = app();
+        let vehicle = crate::schedule::tests::script_test_vehicle("", "", "");
+        app.player = Some(crate::spawn::test_player(vehicle, vec![]));
+        app.camera = Some(omsi_render::Camera {
+            position: glam::DVec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            fov_deg: 60.0,
+            near: 0.1,
+            far: 1000.0,
+        });
+        app.game_action("view_set_outside");
+        app.game_action("view_set_map");
+        let before = app.camera.as_ref().unwrap().position;
+
+        // A right drag turns the free camera in place. In F3 it orbits the bus.
+        app.on_right(true);
+        assert!(app.input.mouse_look);
+        app.look_by(30.0, 5.0);
+        app.on_right(false);
+        let cam = app.camera.as_ref().unwrap();
+        assert_eq!(app.view, "free");
+        assert_eq!(cam.position, before);
+        assert_eq!(cam.yaw, 30.0);
+        assert_eq!(cam.pitch, -50.0);
+
+        let forward = cam.forward().as_dvec3();
+        app.input.keys.insert(KeyCode::KeyW);
+        frames(&mut app, 1);
+        let moved = app.camera.as_ref().unwrap().position - before;
+        assert!(
+            moved.normalize().abs_diff_eq(forward, 1e-5),
+            "{moved:?} vs {forward:?}"
+        );
+        app.game_action("view_set_outside");
+        assert_eq!(app.view, "outside");
+    }
+
+    #[test]
     fn the_zoom_key_works_in_the_free_view_without_a_bus() {
         let mut app = app();
         app.view = "free".into();
@@ -702,14 +908,39 @@ mod tests {
     }
 
     #[test]
+    fn zoom_buttons_and_look_keys_work_while_held() {
+        let mut app = app();
+        let vehicle = crate::schedule::tests::script_test_vehicle("", "", "");
+        app.player = Some(crate::spawn::test_player(vehicle, vec![]));
+        app.view = "outside".into();
+        let distance = app.cam.orbit_dist(app.player.as_ref());
+        app.input.pad_zoom = [true, false, false];
+        frames(&mut app, 2);
+        assert!(app.cam.orbit_dist(app.player.as_ref()) < distance);
+        app.input.pad_zoom = [false; 3];
+        let orbit = app.cam.orbit;
+        app.view = "driver".into();
+        app.input.game_keys = vec![kb("view_look_right", 44, 0)];
+        let look = app.cam.look.0;
+        app.input.keys.insert(winit::keyboard::KeyCode::KeyZ);
+        frames(&mut app, 2);
+        assert!(app.cam.look.0 > look);
+        assert_eq!(app.cam.orbit, orbit);
+        app.input.keys.clear();
+        let look = app.cam.look.0;
+        frames(&mut app, 2);
+        assert_eq!(app.cam.look.0, look);
+    }
+
+    #[test]
     fn letting_go_after_a_switch_to_the_free_view_ends_the_zoom() {
         let mut app = app();
         app.view = "driver".into();
-        app.input.pad_zoom_hold = true;
+        app.input.pad_zoom[2] = true;
         frames(&mut app, 40);
         assert_eq!(app.cam.zoom_hold.factor, 0.5);
         app.view = "free".into();
-        app.input.pad_zoom_hold = false;
+        app.input.pad_zoom[2] = false;
         frames(&mut app, 40);
         assert_eq!(app.cam.zoom_hold.factor, 1.0);
     }
@@ -719,15 +950,15 @@ mod tests {
         let mut app = app();
         app.settings.zoom_hold_latch = true;
         app.view = "driver".into();
-        app.input.pad_zoom_hold = true;
+        app.input.pad_zoom[2] = true;
         frames(&mut app, 1);
-        app.input.pad_zoom_hold = false;
+        app.input.pad_zoom[2] = false;
         frames(&mut app, 40);
         assert_eq!(app.cam.zoom_hold.factor, 0.5);
         app.view = "free".into();
-        app.input.pad_zoom_hold = true;
+        app.input.pad_zoom[2] = true;
         frames(&mut app, 1);
-        app.input.pad_zoom_hold = false;
+        app.input.pad_zoom[2] = false;
         frames(&mut app, 40);
         assert_eq!(app.cam.zoom_hold.factor, 1.0);
     }

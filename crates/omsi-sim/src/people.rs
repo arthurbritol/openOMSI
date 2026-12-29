@@ -41,9 +41,9 @@
 use crate::VehicleInstance;
 use crate::ai_traffic::TrafficSim;
 use crate::crowd::{self, Block, CrowdParams, PathGraph, Walker};
-use crate::human::{Activity, HumanType};
+use crate::human::{Activity, ClothingConditions, HumanType};
 use crate::human_omsi::{AnimInput, OmsiAnim};
-use crate::traffic::{LaneKind, Network};
+use crate::traffic::{Aspect, LaneKind, Network, TrafficLightController};
 use glam::{DVec2, DVec3, Mat4, Vec3};
 use hashbrown::{HashMap, HashSet};
 use omsi_vehicle::PassengerCabin;
@@ -57,10 +57,13 @@ use std::sync::Arc;
 pub mod model;
 #[rustfmt::skip]
 pub mod free_drive;
+
+pub mod request_stops;
 #[rustfmt::skip]
 pub mod cabin;
 #[rustfmt::skip]
 pub mod pednet;
+pub mod own_figures;
 #[rustfmt::skip]
 pub mod spawn;
 #[rustfmt::skip]
@@ -82,6 +85,7 @@ pub mod load;
 pub use load::{PassengerWeight, SectionLoads};
 #[rustfmt::skip]
 pub mod avatar;
+pub mod seat_look;
 #[rustfmt::skip]
 pub mod mirror;
 #[rustfmt::skip]
@@ -100,25 +104,56 @@ pub mod pax_driver;
 #[rustfmt::skip]
 pub mod runners;
 pub mod door_complaints;
+pub mod door_knock;
+pub mod doorway;
 #[rustfmt::skip]
 pub mod ticket_hook;
+pub(crate) mod ticket_inspection;
 // What the renderer has to follow, the money on the desk and what the people need of the map.
 #[rustfmt::skip]
 pub mod bodies;
+mod boarding_order;
 #[rustfmt::skip]
 pub mod entry_doors;
 #[rustfmt::skip]
 pub mod pose_facts;
+
+pub mod access;
+#[cfg(test)]
+mod access_example_tests;
+pub mod access_signals;
+mod access_state;
+pub mod belongings;
+pub mod crossing;
+#[cfg(test)]
+mod given_bus_tests;
+mod ramp_doors;
+mod ride_back;
+mod seat_change;
+mod stop_share;
+mod tip_up;
+pub use access::AccessPhase;
 #[rustfmt::skip]
 pub mod money;
+pub mod aisle_room;
+pub mod card_payment;
+mod fall;
+mod floor_room;
+pub mod make_room;
+mod near_stop;
+mod till;
 #[rustfmt::skip]
 pub mod world;
+#[cfg(test)]
+mod wheelchair_bell_tests;
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests;
 #[cfg(test)]
 #[rustfmt::skip]
 mod population_limit_tests;
+#[cfg(test)]
+mod stop_range_tests;
 #[cfg(test)]
 #[rustfmt::skip]
 mod ticket_hook_tests;
@@ -134,6 +169,10 @@ mod desk_ticket_tests;
 #[rustfmt::skip]
 mod destination_tests;
 #[cfg(test)]
+mod aisle_room_tests;
+#[cfg(test)]
+mod make_room_tests;
+#[cfg(test)]
 #[rustfmt::skip]
 mod entry_doors_tests;
 #[cfg(test)]
@@ -145,22 +184,43 @@ mod no_ticket_tests;
 #[rustfmt::skip]
 mod late_tolerance_tests;
 #[cfg(test)]
+mod red_light_tests;
+#[cfg(test)]
+mod stroller_tests;
+#[cfg(test)]
 mod stuck_tests;
 #[cfg(test)]
 #[rustfmt::skip]
 mod free_drive_tests;
 #[cfg(test)]
+mod day_mood_tests;
+#[cfg(test)]
 #[rustfmt::skip]
 mod board_when_stopped_tests;
 #[cfg(test)]
+mod boarding_queue_tests;
+#[cfg(test)]
 mod door_complaints_tests;
+#[cfg(test)]
+mod door_knock_tests;
+#[cfg(test)]
+mod fall_tests;
+#[cfg(test)]
+mod mirror_tests;
 #[cfg(test)]
 mod restored_riders_tests;
 #[cfg(test)]
+mod roll_in_tests;
+#[cfg(test)]
 mod runner_thanks_tests;
 
+use access::*;
+pub use access_state::ramp_travel;
+use access_state::*;
 use avatar::*;
 use cabin::*;
+use crossing::*;
+use entry_doors::door_point_open;
 use model::*;
 use pax::*;
 use pednet::*;
@@ -169,9 +229,13 @@ use runners::*;
 // The module's API, at the paths it always had in omsi-app (some only returned, never named
 // outside).
 pub use avatar::{AvatarCmd, SeatSpot};
+pub use belongings::Carry;
 pub use bodies::{BodyOp, BodyOps};
 pub use door_requests::DoorRequest;
-pub use mirror::{LanPerson, MirrorPose, placed_bus_id, remote_bus_id, remote_bus_player};
+pub use fall::Cry;
+pub use mirror::{
+    HandedPerson, LanPerson, Looks, MirrorPose, placed_bus_id, remote_bus_id, remote_bus_player,
+};
 pub use model::{BusId, DoorWants, Eye, Footfall, PeopleSim, Person, Place, State, VoiceLine};
 pub use money::Money;
 pub use pax::DutyTrip;
@@ -193,6 +257,10 @@ const BODY_OUTSIDE: f64 = 0.28;
 /// Stops within this distance of the player have their people (Omsi.exe: the stop's tile
 /// and the eight round the camera's, sub_61bf94).
 const STOP_RANGE: f64 = 450.0;
+/// A stop near a player goes far only once no player has been within `STOP_RANGE` and
+/// this many metres more of it for `FAR_AFTER` seconds (`stops_tick`, #4135).
+const STOP_RANGE_KEEP: f64 = 30.0;
+const FAR_AFTER: f32 = 3.0;
 /// Pedestrians stroll within this distance of the player (m).
 const STROLL_RADIUS: f64 = 200.0;
 /// How far in front of a seat's hip point somebody stands to sit down - where the feet

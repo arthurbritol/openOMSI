@@ -13,7 +13,7 @@ check your content, and how to report a bug.
 | Stuck at a bridge or an invisible wall on a mod map | **Esc → Options →** *Collisions with objects* off (also in **Settings → Gameplay**) |
 | Keys do not do what you set | the **Controls** page says which driving keys preset is in use (Settings → Driving → *Driving keys*) |
 | The bus does not move | read the notes in the top-left corner: parking brake, air pressure, gearbox. See [Driving](DRIVING.md#starting-a-bus) |
-| Multiplayer: you do not meet the others | everyone needs the host's map; a map installed through the Mods page is passed on, one in the OMSI 2 folder is not. See [Playing together](MULTIPLAYER.md) |
+| Multiplayer: you do not meet the others | everyone needs the host's map installed: a game you host does not send it. See [Playing together](MULTIPLAYER.md) |
 | A bus or a map shows errors | check it with the Model test (see [Checking content](#checking-content)) |
 | DLSS or FSR 3 is not offered | see [Graphics](GRAPHICS.md#upscaling): Windows, DirectX 12 or Vulkan, and the vendor's DLLs beside the game |
 | No radio | see [Radio](RADIO.md#when-nothing-plays) |
@@ -81,11 +81,14 @@ itself after failed starts. If the game runs in safe mode, try in turn:
   acceleration, then the game once more with a fresh web view profile.
 - **Linux**: it needs WebKitGTK 4.1 (see [Linux and Steam Deck](#linux-and-steam-deck)). The game
   says so in a desktop dialog and in the terminal. A window that opens but stays empty (#2713):
-  the launcher turns WebKitGTK's DMA-BUF renderer off by default, and when its page has drawn
-  nothing 7 s after the start it starts once more with accelerated compositing off too (the
-  same as starting it with `OPENOMSI_WEBVIEW_SAFE=1`). Errors of the page itself go into
-  `launcher.log` (`webview: page error: ...`). `WEBKIT_DISABLE_DMABUF_RENDERER=0` brings the
-  DMA-BUF renderer back.
+  the launcher draws with WebKitGTK's DMA-BUF renderer first, and when its page has drawn
+  nothing 7 s after the start it starts once more without it, then once more with accelerated
+  compositing off too (the same as starting it with `OPENOMSI_WEBVIEW_SAFE=1`). That DMA-BUF
+  drew nothing is remembered (`webview-no-dmabuf` in the launcher's data folder), so only the
+  first start waits; a new version tries it again. Errors of the page itself go into
+  `launcher.log` (`webview: page error: ...`). `WEBKIT_DISABLE_DMABUF_RENDERER=1` keeps the
+  DMA-BUF renderer off, `=0` keeps it on; without it the route preview's map moves slowly
+  (#4724).
 
 When nothing helps, the game says why, names the launcher's log (`launcher.log`, see
 [Logs](#logs)) and offers to start with its own menu instead (the same as `openomsi --menu`), so

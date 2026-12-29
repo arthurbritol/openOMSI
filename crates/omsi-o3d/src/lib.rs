@@ -74,6 +74,17 @@ pub struct Mesh {
     pub joints: Vec<Joint>,
     /// Blend shapes (morph targets) of an import: offsets of some vertices.
     pub morphs: Vec<Morph>,
+    /// The named nodes of a glTF that have a mesh of their own (not a skinned one).
+    pub parts: Vec<Part>,
+}
+
+/// A node of a model (see [`Mesh::parts`]): its name, where its origin is in the mesh frame,
+/// and its vertices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub name: String,
+    pub origin: Vec3,
+    pub vertices: std::ops::Range<u32>,
 }
 
 /// A joint of a skeleton (see [`Mesh::joints`]).
@@ -164,6 +175,14 @@ impl<'a> Cur<'a> {
         self.p += n;
         Ok(s.into_owned())
     }
+}
+
+/// Is this `.o3d` (its first bytes are enough) one of OMSI 2's protected meshes - version 7
+/// with both flag bits set (the alternative key and long indices), the form payware ships in
+/// (see "Protected v7 files" in `parse_o3d`)? Multiplayer passes no vehicle or map that uses one
+/// on to other players.
+pub fn is_protected(head: &[u8]) -> bool {
+    head.len() >= 4 && head[0] == 0x84 && head[1] == 0x19 && head[2] >= 7 && head[3] & 3 == 3
 }
 
 /// Parse an `.o3d` file from memory.
@@ -601,6 +620,17 @@ mod tests {
                 }]
             }]
         );
+    }
+
+    /// Only version 7+ with both protection flag bits is a protected mesh.
+    #[test]
+    fn a_protected_mesh_is_told_by_its_header() {
+        assert!(is_protected(&header(7, 3, 0x1234).0));
+        assert!(!is_protected(&header(7, 1, 0x1234).0));
+        assert!(!is_protected(&header(6, 3, 0x1234).0));
+        assert!(!is_protected(&header(3, 3, 0).0));
+        assert!(!is_protected(b"\x84\x19"));
+        assert!(!is_protected(b"not a mesh"));
     }
 
     #[test]

@@ -1,6 +1,38 @@
 use super::Settings;
 
 #[test]
+fn traffic_schedule_defaults_to_neutral_and_closes_at_midnight() {
+    assert_eq!(
+        Settings::traffic_density_curve_from_text(""),
+        vec![
+            (0.0, 1.0),
+            (6.0, 1.0),
+            (9.0, 1.0),
+            (15.0, 1.0),
+            (18.0, 1.0),
+            (24.0, 1.0)
+        ]
+    );
+}
+
+#[test]
+fn traffic_schedule_reads_and_bounds_percentages() {
+    assert_eq!(
+        Settings::traffic_density_curve_from_text(
+            "ai_traffic_00=250\nai_traffic_06=not-a-number\nai_traffic_09=400%"
+        ),
+        vec![
+            (0.0, 2.5),
+            (6.0, 1.0),
+            (9.0, 3.0),
+            (15.0, 1.0),
+            (18.0, 1.0),
+            (24.0, 2.5)
+        ]
+    );
+}
+
+#[test]
 fn selected_frame_limit_round_trips_into_game_settings() {
     let mut ui = omsi_launcher_lib::settings_from_text(None);
     ui["max_fps"] = serde_json::json!(30);
@@ -177,6 +209,10 @@ fn the_texture_memory_saver_is_off_until_turned_on() {
     let text =
         omsi_launcher_lib::settings_to_text(&omsi_launcher_lib::settings_from_text(None), None);
     assert!(!Settings::from_text(&text).texture_vram_saver);
+    let mut lost = Settings::default();
+    assert!(!lost.texture_vram_saver);
+    lost.apply_safe_gpu(1);
+    assert!(lost.texture_vram_saver);
 }
 
 /// DXT/BC on the GPU: on unless the file says off; the launcher and the game start
@@ -383,24 +419,27 @@ fn the_announcement_volume_is_full_at_first_and_kept() {
     assert_eq!(super::Settings::from_text(&text).vol_announce, 0.25);
 }
 
-/// The own bus and radio volumes (#4039) are full at first, kept through a save, by the
+/// The own bus, radio (#4039) and passengers' (#4875) volumes are full at first, kept through a save, by the
 /// launcher too, and held to 0..1.
 #[test]
 fn the_own_bus_and_radio_volumes_are_full_at_first_and_kept() {
     let d = super::Settings::default();
     assert_eq!((d.vol_own_bus, d.vol_radio), (1.0, 1.0));
+    assert_eq!(d.vol_passengers, 1.0);
     let s = super::Settings::from_text("vol_own_bus=0.4\nvol_radio=0.9\n");
     assert_eq!((s.vol_own_bus, s.vol_radio), (0.4, 0.9));
     let again = super::Settings::from_text(&s.to_text());
     assert_eq!((again.vol_own_bus, again.vol_radio), (0.4, 0.9));
     let loud = super::Settings::from_text("vol_own_bus=2\nvol_radio=-1\n");
     assert_eq!((loud.vol_own_bus, loud.vol_radio), (1.0, 0.0));
-    let mut launcher = omsi_launcher_lib::settings_from_text(Some("vol_radio=0.3\n"));
+    let mut launcher =
+        omsi_launcher_lib::settings_from_text(Some("vol_radio=0.3\nvol_passengers=0.7\n"));
     assert_eq!(launcher["vol_radio"], 0.3);
     launcher["vol_own_bus"] = serde_json::json!(0.25);
     let text = omsi_launcher_lib::settings_to_text(&launcher, None);
     let saved = super::Settings::from_text(&text);
     assert_eq!((saved.vol_own_bus, saved.vol_radio), (0.25, 0.3));
+    assert_eq!(saved.vol_passengers, 0.7);
 }
 
 #[test]
@@ -419,17 +458,6 @@ fn mouse_pedal_strength_is_saved_and_clamped() {
         super::Settings::from_text("mouse_pedal_strength=9\n").mouse_pedal_strength,
         4.0
     );
-}
-
-#[test]
-fn triple_hud_defaults_to_the_centre_panel_and_can_span() {
-    let mut s = super::Settings::from_text("triple_screen=1\n");
-    assert_eq!(s.hud_viewport((5760, 1080)), [1920.0, 0.0, 1920.0, 1080.0]);
-    assert_eq!(s.hud_viewport((5761, 1080)), [1921.0, 0.0, 1921.0, 1080.0]);
-    s.triple_hud_center = false;
-    assert_eq!(s.hud_viewport((5761, 1080)), [0.0, 0.0, 5761.0, 1080.0]);
-    let s = super::Settings::from_text("triple_screen=0\n");
-    assert_eq!(s.hud_viewport((1920, 1080)), [0.0, 0.0, 1920.0, 1080.0]);
 }
 
 #[test]
@@ -572,18 +600,6 @@ fn photo_mode_setting_round_trip() {
     assert_eq!(s.photo_mode, "advanced");
     assert_eq!(Settings::from_text(&s.to_text()).photo_mode, "advanced");
     assert_eq!(Settings::from_text("photo_mode=pro\n").photo_mode, "simple");
-}
-
-#[test]
-fn character_models_setting_round_trip() {
-    assert_eq!(Settings::default().character_models, "original");
-    let s = Settings::from_text("character_models=improved\n");
-    assert_eq!(s.character_models, "improved");
-    assert!(s.to_text().contains("character_models=improved"));
-    assert_eq!(
-        Settings::from_text("character_models=whatever\n").character_models,
-        "original"
-    );
 }
 
 #[test]
@@ -892,6 +908,15 @@ fn remote_cockpit_round_trips_and_is_off_by_default() {
 }
 
 #[test]
+fn stream_overlay_round_trips_and_is_off_by_default() {
+    let off = Settings::default();
+    assert!(!off.stream_overlay && !off.streamer_mode);
+    let s = Settings::from_text("stream_overlay=1\nstream_overlay_port=9100\nstreamer_mode=1\n");
+    assert!(s.stream_overlay && s.streamer_mode && s.stream_overlay_port == 9100);
+    assert_eq!(Settings::from_text(&s.to_text()), s);
+}
+
+#[test]
 fn voice_chat_is_off_by_default_and_round_trips() {
     let d = Settings::default();
     assert!(!d.voice_enabled && !d.voice_all_off && d.voice_mode == "ptt" && d.voice_range == 75.0);
@@ -1104,7 +1129,7 @@ fn lamp_shadows_on_by_default_and_round_trip_through_the_launcher() {
 }
 
 /// The cab wheel's rotation: the bus's own (0) at first and in a file from before it; under 90
-/// Automatic, else rounded within 180..=1800, as the launcher reads it; kept through both
+/// Automatic, else rounded within 180..=2700, as the launcher reads it; kept through both
 /// writers.
 #[test]
 fn cab_wheel_rotation_defaults_to_the_bus_and_is_clamped() {
@@ -1124,8 +1149,8 @@ fn cab_wheel_rotation_defaults_to_the_bus_and_is_clamped() {
         ("120", 180),
         ("180", 180),
         ("900.4", 900),
-        ("1800", 1800),
-        ("5000", 1800),
+        ("2700", 2700),
+        ("5000", 2700),
     ] {
         assert_eq!(
             Settings::from_text(&format!("cab_wheel_rotation={text}\n")).cab_wheel_rotation,
@@ -1274,7 +1299,9 @@ fn the_note_kinds_go_round_the_file() {
         s.notes_tickets,
         s.notes_tickets_right,
     ) = (false, true, false, true, true);
+    s.note_topics[omsi_hud::notes::Topic::View as usize] = false;
     let back = Settings::from_text(&s.to_text());
+    assert_eq!(back.note_topics, s.note_topics);
     assert_eq!(
         (
             back.notes_driving,
@@ -1403,19 +1430,40 @@ fn the_milezero_volume_is_read_within_its_range() {
     );
 }
 
-/// The arrows' view staying where it was turned (#3007) is off at first and kept through the
-/// game's and the launcher's files.
+/// Arrow keys turn the view and retain it by default; explicit choices survive both
+/// the game's and the launcher's settings files.
 #[test]
-fn the_arrows_view_staying_is_off_at_first_and_kept() {
-    assert!(!super::Settings::default().arrow_look_stays);
-    let s = super::Settings::from_text("arrow_look_stays=1\n");
-    assert!(s.arrow_look_stays);
-    assert!(super::Settings::from_text(&s.to_text()).arrow_look_stays);
-    let mut launcher = omsi_launcher_lib::settings_from_text(None);
-    assert_eq!(launcher["arrow_look_stays"], false);
-    launcher["arrow_look_stays"] = serde_json::json!(true);
-    let text = omsi_launcher_lib::settings_to_text(&launcher, None);
-    assert!(super::Settings::from_text(&text).arrow_look_stays);
+fn the_arrows_view_staying_is_on_at_first_and_kept() {
+    let defaults = super::Settings::default();
+    assert!(!defaults.arrows_switch_cams);
+    assert!(defaults.arrow_look_stays);
+    let missing = super::Settings::from_text("");
+    assert!(!missing.arrows_switch_cams);
+    assert!(missing.arrow_look_stays);
+    let launcher = omsi_launcher_lib::settings_from_text(None);
+    assert_eq!(launcher["arrows_switch_cams"], false);
+    assert_eq!(launcher["arrow_look_stays"], true);
+    let text = omsi_launcher_lib::settings_to_text(&serde_json::json!({}), None);
+    let saved = super::Settings::from_text(&text);
+    assert!(!saved.arrows_switch_cams);
+    assert!(saved.arrow_look_stays);
+    for (switch, stays) in [(false, false), (false, true), (true, false), (true, true)] {
+        let text = format!(
+            "arrows_switch_cams={}\narrow_look_stays={}\n",
+            switch as u8, stays as u8
+        );
+        let s = super::Settings::from_text(&text);
+        let saved = super::Settings::from_text(&s.to_text());
+        assert_eq!(saved.arrows_switch_cams, switch);
+        assert_eq!(saved.arrow_look_stays, stays);
+        let launcher = omsi_launcher_lib::settings_from_text(Some(&text));
+        assert_eq!(launcher["arrows_switch_cams"], switch);
+        assert_eq!(launcher["arrow_look_stays"], stays);
+        let text = omsi_launcher_lib::settings_to_text(&launcher, None);
+        let saved = super::Settings::from_text(&text);
+        assert_eq!(saved.arrows_switch_cams, switch);
+        assert_eq!(saved.arrow_look_stays, stays);
+    }
 }
 
 /// The mirror panels following the indicators (#3292) are off at first and kept through the
@@ -1432,3 +1480,11 @@ fn the_mirror_panels_following_the_indicators_is_off_at_first_and_kept() {
     let text = omsi_launcher_lib::settings_to_text(&launcher, None);
     assert!(super::Settings::from_text(&text).mirror_hud_blinkers);
 }
+
+mod ai_recklessness_tests;
+/// The settings this pack adds: sharing our bus, the cheap SSAO.
+mod pack_options;
+mod triple_hud;
+
+mod ai_parked;
+mod character;

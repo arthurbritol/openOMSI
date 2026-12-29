@@ -76,6 +76,7 @@ fn the_steering_cross_is_a_white_cross_with_a_dark_edge() {
 }
 
 use super::*;
+use ab_glyph::{Font, FontVec};
 
 #[test]
 fn a_server_notice_is_read_and_fades() {
@@ -268,6 +269,16 @@ fn vr_settings_sidebar_keeps_back_clear() {
 }
 
 #[test]
+fn a_headset_shows_every_panel_once() {
+    // navigator 0, a message 1, the pointer's name 2, the pointer 3, the trip's report 4
+    let own = [Some(3), Some(2), Some(0)];
+    assert_eq!(headset_panels(5, 0..0, own), [1, 4]);
+    // the menu from 1 to 2, and the question drawn over it
+    assert_eq!(headset_panels(5, 1..3, [Some(4), None, Some(0)]), [1, 2, 3]);
+    assert!(headset_panels(0, 7..7, own).is_empty());
+}
+
+#[test]
 fn text_renders_with_an_outline() {
     let f = FontVec::try_from_vec(INTER.to_vec()).unwrap();
     let img = render_text(&f, "Savva: hi", 20.0, [255, 255, 255, 220]);
@@ -397,4 +408,51 @@ fn chat_filter_stars_out_swearing() {
         filter_chat("next stop Rathaus Spandau"),
         "next stop Rathaus Spandau"
     );
+}
+
+/// With the interface moved to a part of the window (the 16:9 safe area, the centre screen)
+/// the volume slider of the MileZero card is where it is drawn.
+#[test]
+fn the_milezero_slider_moves_with_the_card() {
+    let mut ui = super::Ui::new().unwrap();
+    ui.mz.rect = Some([10.0, 0.0, 200.0, 90.0]);
+    ui.mz.volume = Some([20.0, 60.0, 120.0, 80.0]);
+    ui.shift_hitboxes(440.0);
+    assert_eq!(ui.mz.rect, Some([450.0, 0.0, 640.0, 90.0]));
+    assert_eq!(ui.mz.volume, Some([460.0, 60.0, 560.0, 80.0]));
+}
+
+#[test]
+fn a_tap_on_the_lesson_turns_or_folds_it() {
+    use super::LessonTap::*;
+    let mut ui = super::Ui::new().unwrap();
+    assert_eq!(ui.tutorial_tap(150.0, 60.0), None, "no lesson shown");
+    ui.tutorial_rects = [
+        Some([100.0, 50.0, 400.0, 250.0]),
+        Some([200.0, 50.0, 300.0, 90.0]),
+    ];
+    assert_eq!(ui.tutorial_tap(110.0, 60.0), Some(Back));
+    assert_eq!(ui.tutorial_tap(240.0, 200.0), Some(Back));
+    assert_eq!(ui.tutorial_tap(390.0, 60.0), Some(Next));
+    assert_eq!(ui.tutorial_tap(250.0, 60.0), Some(Fold));
+    assert_eq!(ui.tutorial_tap(390.0, 260.0), None, "under the card");
+    ui.shift_hitboxes(1000.0);
+    assert_eq!(ui.tutorial_tap(250.0, 60.0), None);
+    assert_eq!(ui.tutorial_tap(1250.0, 60.0), Some(Fold));
+}
+
+/// A kept width is the one measured, and each size and weight has its own.
+#[test]
+fn a_text_is_as_wide_the_second_time_it_is_measured() {
+    let text = super::TextCache::new().unwrap();
+    let measure = || {
+        [
+            text.width_raw("Krankenhaus", 14.0),
+            text.width_raw("Krankenhaus", 15.0),
+            text.width_bold("Krankenhaus", 14.0),
+        ]
+    };
+    let first = measure();
+    assert_eq!(first, measure());
+    assert!(first[0] < first[1] && first[0] < first[2], "{first:?}");
 }

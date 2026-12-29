@@ -172,6 +172,123 @@ fn the_axle_steers_as_far_left_as_right() {
     );
 }
 
+#[test]
+fn three_axle_static_loads_follow_spring_rates() {
+    let mut def = bus();
+    def.mass = 14.2;
+    def.axles[0].long = 2.5821;
+    def.axles[0].spring = 280.0;
+    def.axles[1].long = -2.8251;
+    def.axles[1].spring = 450.0;
+    def.axles[1].driven = true;
+    let mut rear = def.axles[1].clone();
+    rear.long = -4.3226;
+    rear.spring = 150.0;
+    rear.driven = false;
+    def.axles.push(rear);
+
+    let loads = wheel_rest_loads(&def);
+    let total_weight = def.mass_kg() * 9.81;
+    let axle_loads: Vec<f32> = loads.iter().map(|load| 2.0 * load).collect();
+    let total_load: f32 = axle_loads.iter().sum();
+    let pitch_moment: f32 = axle_loads
+        .iter()
+        .zip(&def.axles)
+        .map(|(load, axle)| load * axle.long)
+        .sum();
+    let spring_compressions: Vec<f32> = loads
+        .iter()
+        .zip(&def.axles)
+        .map(|(load, axle)| load / (axle.spring * 1000.0))
+        .collect();
+    let slope = |i: usize, j: usize| {
+        (spring_compressions[j] - spring_compressions[i]) / (def.axles[j].long - def.axles[i].long)
+    };
+
+    assert!((total_load - total_weight).abs() < 1.0, "{total_load}");
+    assert!(pitch_moment.abs() < 1.0, "{pitch_moment}");
+    assert!(
+        (slope(0, 1) - slope(1, 2)).abs() < 1e-5,
+        "{spring_compressions:?}"
+    );
+}
+
+/// An axle the springs would have to pull down (a negative load) carries nothing, and the
+/// others still carry the whole weight, balanced about the centre of gravity.
+#[test]
+fn an_axle_that_would_pull_down_is_unloaded() {
+    let mut def = bus();
+    def.cog = None;
+    def.axles[0].long = -1.0;
+    def.axles[0].spring = 150.0;
+    def.axles[1].long = 1.0;
+    def.axles[1].spring = 450.0;
+    let mut third = def.axles[1].clone();
+    third.long = 3.0;
+    third.spring = 150.0;
+    def.axles.push(third);
+
+    let loads = wheel_rest_loads(&def);
+    let axle_loads: Vec<f32> = loads.iter().map(|load| 2.0 * load).collect();
+    let total_weight = def.mass_kg() * 9.81;
+    let total_load: f32 = axle_loads.iter().sum();
+    let pitch_moment: f32 = axle_loads
+        .iter()
+        .zip(&def.axles)
+        .map(|(load, axle)| load * axle.long)
+        .sum();
+
+    assert_eq!(axle_loads[2], 0.0, "{axle_loads:?}");
+    assert!(axle_loads.iter().all(|&l| l >= 0.0), "{axle_loads:?}");
+    assert!((total_load - total_weight).abs() < 1.0, "{total_load}");
+    assert!(pitch_moment.abs() < 1.0, "{pitch_moment}");
+}
+
+/// Loads stay finite, never negative, and carry the whole weight for extreme spring
+/// ratios, axles almost on one spot, and a centre of gravity outside the axles (there the
+/// nearest axle carries it all, as documented on `wheel_rest_loads`).
+#[test]
+fn rest_loads_hold_for_extreme_axle_layouts() {
+    let layouts: [(&str, [(f32, f32); 3]); 5] = [
+        ("stiff ratio", [(-2.0, 1.0), (1.0, 100_000.0), (3.0, 1.0)]),
+        (
+            "soft ratio",
+            [(-2.0, 100_000.0), (1.0, 1.0), (3.0, 100_000.0)],
+        ),
+        (
+            "almost one spot",
+            [(1.0, 150.0), (1.0001, 450.0), (1.0002, 150.0)],
+        ),
+        ("cog behind", [(1.0, 150.0), (2.5, 450.0), (4.0, 150.0)]),
+        ("cog ahead", [(-4.0, 150.0), (-2.5, 450.0), (-1.0, 150.0)]),
+    ];
+    for (name, axles) in layouts {
+        let mut def = bus();
+        def.cog = None;
+        let template = def.axles[1].clone();
+        def.axles = axles
+            .iter()
+            .map(|&(long, spring)| {
+                let mut a = template.clone();
+                a.long = long;
+                a.spring = spring;
+                a
+            })
+            .collect();
+        let loads = wheel_rest_loads(&def);
+        let total: f32 = loads.iter().map(|l| 2.0 * l).sum();
+        let weight = def.mass_kg() * 9.81;
+        assert!(
+            loads.iter().all(|l| l.is_finite() && *l >= 0.0),
+            "{name}: {loads:?}"
+        );
+        assert!(
+            (total - weight).abs() < weight * 1e-4,
+            "{name}: {total} of {weight}"
+        );
+    }
+}
+
 /// A brake stronger than the road takes locks the wheels (the ABS scripts see the
 /// wheel stand while the bus still moves); a brake the road takes keeps them turning.
 #[test]
@@ -313,6 +430,7 @@ fn pusher_front_section_is_pushed_through_the_joint() {
         rolling: 0.0,
         load: 70_000.0,
         joint_load: 0.0,
+        lever: 0.0,
         spin: 0.0,
         slipping: false,
         inertia_inv: DEFAULT_INERTIA_INV,
@@ -409,6 +527,52 @@ fn pusher_front_section_is_pushed_through_the_joint() {
     );
 }
 
+/// #4936: a pusher pulling away lifts its joint, as OMSI 2's does: the rear section's
+/// driven axle pushes at the road and the joint holds it above, which turns the section up
+/// about its axle and takes weight off the front section's tail. It used to dip instead.
+#[test]
+fn a_pushers_joint_lifts_as_it_pulls_away() {
+    let mut def = bus();
+    def.axles.iter_mut().for_each(|a| a.driven = false);
+    let rear = CoupledPart {
+        point: Vec3::new(0.0, -4.456, 0.503),
+        dir: Vec3::Y,
+        mass: 7200.0,
+        driven_wheels: 2,
+        radius: 0.47,
+        driven_load: 66_000.0,
+        brake: 0.0,
+        rolling: 0.0,
+        load: 66_000.0,
+        joint_load: 6000.0,
+        lever: 0.503 / 4.6,
+        spin: 0.0,
+        slipping: false,
+        inertia_inv: DEFAULT_INERTIA_INV,
+        side: Vec3::ZERO,
+    };
+    let g = road(1e9, 0.0);
+    for realistic in [false, true] {
+        let mut rb = RigidBody::from_definition(&def, &[]);
+        rb.realistic = realistic;
+        rb.coupled = vec![rear];
+        rb.place(DVec3::ZERO, 0.0);
+        run(&mut rb, 3.0, 0.0, 5000.0, &g);
+        let joint_z =
+            |rb: &RigidBody| (rb.origin() + rb.orientation.mul_vec3(rear.point).as_dvec3()).z;
+        let standing = joint_z(&rb);
+        let mut top = f64::MIN;
+        for _ in 0..60 {
+            run(&mut rb, 1.0 / 60.0, 12_000.0, 0.0, &g);
+            top = top.max(joint_z(&rb));
+        }
+        assert!(
+            top > standing + 0.004,
+            "realistic {realistic}: the joint went from {standing:.4} m up to {top:.4} m"
+        );
+    }
+}
+
 /// #1083: the driven axle of a pusher's rear section spins on ice as the bus's own driven
 /// wheels do (Omsi.exe runs the section as a vehicle of its own wheels): asked for more than
 /// the road gives, its wheels turn faster than the bus goes and push it with the sliding
@@ -428,6 +592,7 @@ fn a_pushers_driven_rear_axle_spins_on_ice() {
         rolling: 0.0,
         load: 70_000.0,
         joint_load: 0.0,
+        lever: 0.0,
         spin: 0.0,
         slipping: false,
         inertia_inv: DEFAULT_INERTIA_INV,
@@ -476,6 +641,7 @@ fn towed_weight_on_a_grade() {
         rolling: 0.0,
         load: 70_000.0,
         joint_load: 0.0,
+        lever: 0.0,
         spin: 0.0,
         slipping: false,
         inertia_inv: DEFAULT_INERTIA_INV,
@@ -1490,6 +1656,7 @@ mod anchor;
 mod ground_omsi;
 mod modes;
 mod pitch;
+mod rear_swing;
 mod resistance;
 mod sliding;
 mod standing;
