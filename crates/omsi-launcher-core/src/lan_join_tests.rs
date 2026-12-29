@@ -104,9 +104,6 @@ fn a_company_session_passes_its_company_to_the_game() {
         };
         assert_eq!(value(&d), None, "{bad:?}");
     }
-    let solo = Duty {
-        lan: None,
-        ..base
-    };
+    let solo = Duty { lan: None, ..base };
     assert_eq!(value(&solo), None);
 }
