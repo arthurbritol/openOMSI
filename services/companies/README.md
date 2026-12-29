@@ -51,7 +51,8 @@ timestamp. Request bodies are limited to 2 KB while their bytes are read.
 ## Local testing and hosting
 
 Run `node --test logic.test.mjs` here. To exercise the HTTP routes and Durable Object
-locally, run `npx wrangler@4 dev --local --port 8787`. Set
+locally, run `npx wrangler@4 dev --local --port 8787`. In a second terminal, run
+`node smoke.mjs` to verify registration, lookup, removal and rejection of a stale registration. Set
 `OPENOMSI_COMPANIES_SERVICE=http://127.0.0.1:8787` for both launcher processes on that machine.
 
 Invitations require an explicit endpoint. Local company editing works without one.
