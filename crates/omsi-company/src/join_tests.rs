@@ -1264,7 +1264,7 @@ fn visits_are_written_into_the_file() {
 
 #[test]
 fn launcher_edits_and_host_visits_from_two_processes_are_preserved() {
-    const WORKER: &str = "OMSI_COMPANY_CONCURRENT_WORKER";
+    const WORKER: &str = "COMPANY_CONCURRENT_WORKER";
     if let Ok(spec) = std::env::var(WORKER) {
         let (kind, path, id) = serde_json::from_str::<(String, String, String)>(&spec).unwrap();
         let path = std::path::Path::new(&path);
