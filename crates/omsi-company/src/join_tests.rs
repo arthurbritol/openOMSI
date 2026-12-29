@@ -874,6 +874,13 @@ fn the_owner_gives_a_member_a_line_and_a_bus() {
     let given = c.given_to(&bob);
     assert_eq!(given.line.unwrap().line, "42");
     assert_eq!(given.bus.unwrap().number, "7");
+    // A line with no service days stays assigned, but sends no duty until reactivated.
+    let mut edited = c.clone();
+    edited.lines[0].days = 0;
+    assert!(edited.given_to(&bob).line.is_none());
+    assert!(edited.given_to(&bob).bus.is_some());
+    edited.lines[0].days = 2;
+    assert_eq!(edited.given_to(&bob).line.unwrap().id, line);
     // somebody who is not a member was given nothing
     let none = c.given_to(&key(9).public());
     assert!(none.line.is_none() && none.bus.is_none());
