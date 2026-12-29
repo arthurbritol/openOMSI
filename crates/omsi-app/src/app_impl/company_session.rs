@@ -291,14 +291,10 @@ impl App {
             }
             // Send the initial duty and any later change made by the owner while the
             // session is live. A per-player "sent once" marker misses changed assignments.
-            let assignment =
-                given
-                    .and_then(|g| g.line)
-                    .filter(|l| l.days != 0)
-                    .map(|l| DutyAssignment {
-                        line: l.line.clone(),
-                        tour: l.tour.clone(),
-                    });
+            let assignment = given.and_then(|g| g.line).map(|l| DutyAssignment {
+                line: l.line.clone(),
+                tour: l.tour.clone(),
+            });
             if record_duty_assignment(&mut door.duty_assignments, id, assignment.clone()) {
                 if let Some(l) = assignment.filter(|l| !l.tour.is_empty()) {
                     log::info!(

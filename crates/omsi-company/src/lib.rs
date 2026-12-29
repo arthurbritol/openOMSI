@@ -372,7 +372,11 @@ impl Company {
     pub fn given_to(&self, key: &str) -> Given<'_> {
         let m = self.members.iter().find(|m| m.key == key);
         Given {
-            line: m.and_then(|m| self.lines.iter().find(|l| l.id == m.assignment.line)),
+            line: m.and_then(|m| {
+                self.lines
+                    .iter()
+                    .find(|l| l.id == m.assignment.line && l.days != 0)
+            }),
             bus: m.and_then(|m| self.fleet.iter().find(|f| f.id == m.assignment.bus)),
         }
     }
