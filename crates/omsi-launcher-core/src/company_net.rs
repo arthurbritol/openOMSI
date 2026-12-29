@@ -16,16 +16,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The address service (`services/companies`).
-const SERVICE: &str = "https://companies.openomsi.org";
+// Hosting is opt-in until a project endpoint is agreed on.
+fn configured_service(value: &str) -> Option<String> {
+    let base = value.trim().trim_end_matches('/');
+    let request = ureq::get(base).request_url().ok()?;
+    let uri = request.as_url();
+    let host = uri.host_str()?;
+    let local = uri.scheme() == "http" && host == "127.0.0.1";
+    (uri.scheme() == "https" || local).then(|| base.to_owned())
+}
 
-/// The service in use: `OPENOMSI_COMPANIES_SERVICE` for one of your own.
-pub fn service() -> String {
+fn service() -> Result<String> {
     std::env::var("OPENOMSI_COMPANIES_SERVICE")
         .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://127.0.0.1"))
-        .unwrap_or_else(|| SERVICE.to_string())
+        .and_then(|value| configured_service(&value))
+        .ok_or_else(|| anyhow!("The address service could not be reached"))
 }
 
 fn now() -> u64 {
@@ -201,7 +206,7 @@ fn register(hash: &str, key: &keys::Key, address: &str) -> Result<()> {
         json!({ "hash": hash, "key": key.public(), "address": address, "ts": ts, "sig": sig });
     let (status, _) = request(
         "POST",
-        &format!("{}/v1/register", service()),
+        &format!("{}/v1/register", service()?),
         Some(&body.to_string()),
     )
     .map_err(|_| anyhow!("The address service could not be reached"))?;
@@ -215,12 +220,13 @@ fn register(hash: &str, key: &keys::Key, address: &str) -> Result<()> {
 }
 
 fn unlist(hash: &str, key: &keys::Key) {
+    let Ok(endpoint) = service() else { return };
     let ts = now();
     let sig = key.sign("unlist.v1", format!("{hash}|{ts}").as_bytes());
     let body = json!({ "hash": hash, "key": key.public(), "ts": ts, "sig": sig });
     let _ = request(
         "POST",
-        &format!("{}/v1/unlist", service()),
+        &format!("{endpoint}/v1/unlist"),
         Some(&body.to_string()),
     );
 }
@@ -302,6 +308,7 @@ fn net_loop(
 /// computer and starts the tunnel and the beat. The company is reachable once its state says
 /// `online` (see [`status`]).
 pub fn open(id: &str) -> Result<()> {
+    service()?;
     if is_open(id) {
         return Ok(());
     }
@@ -530,6 +537,7 @@ pub fn join_start(code: &str, name: &str) -> Result<u64> {
     let Some(code) = invite::parse(code) else {
         bail!("This is not an invitation code");
     };
+    service()?;
     let id = u64::from_le_bytes(omsi_net::secure_random::<8>());
     let job = Arc::new(Job {
         state: Mutex::new(JobState {
@@ -577,7 +585,7 @@ fn try_join(job: &Job, code: &str, name: &str) -> Result<()> {
     let key = crate::company::update(|s| Ok(s.member_key(omsi_net::secure_random::<32>())))?;
     // where the owner is
     let hash = invite::hash(code);
-    let (status, text) = request("GET", &format!("{}/v1/resolve/{hash}", service()), None)
+    let (status, text) = request("GET", &format!("{}/v1/resolve/{hash}", service()?), None)
         .map_err(|_| anyhow!("The address service could not be reached"))?;
     if status == 404 {
         bail!("No company is open with this code: the owner must open it first");
@@ -701,8 +709,14 @@ mod tests {
 
     #[test]
     fn the_service_can_be_chosen_only_by_https_or_local_address() {
-        // (not set: the default; the environment is not touched by this test)
-        assert!(service().starts_with("https://") || service().starts_with("http://127.0.0.1"));
+        assert_eq!(
+            configured_service(" https://example.org/ ").as_deref(),
+            Some("https://example.org")
+        );
+        assert!(configured_service("http://127.0.0.1:8787").is_some());
+        for bad in ["", "http://example.org", "http://127.0.0.1.example.org"] {
+            assert!(configured_service(bad).is_none());
+        }
     }
 
     #[test]

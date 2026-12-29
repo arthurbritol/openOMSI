@@ -150,6 +150,8 @@ The company has to be **open on the owner's computer while somebody asks in**; o
 it needs nobody. Closing the company (or the launcher) shuts the door. **Members** lists who is in;
 the owner can take one out. Someone the owner turned down three times cannot ask again for an hour.
 
+Invitations require both launchers to set `OPENOMSI_COMPANIES_SERVICE` to the same HTTPS endpoint.
+
 What the address service knows is a hash of the code, the owner's public key and the tunnel's
 address; no name, no member, no company ([services/companies](../services/companies/README.md)). A
 computer that answers at that address has to show it knows the invitation code and sign with the

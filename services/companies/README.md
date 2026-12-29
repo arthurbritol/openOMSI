@@ -48,11 +48,15 @@ timestamp. Request bodies are limited to 2 KB while their bytes are read.
 * `unlist` answers 204 whatever there was, so nobody can find out which codes exist, and a
   lookup of a code that is not there answers the same as one that is wrong.
 
-## Tests and deploy
+## Local testing and hosting
 
-`node --test logic.test.mjs` runs the rules (including a signature made by the Rust side, so
-that both ends check the same bytes). `.github/workflows/services.yml` deploys it on every push
-to `main` that touches `services/` (Worker `openomsi-companies`, at
-`https://companies.openomsi.org`). By hand: `npx wrangler login` once, then `npx wrangler
-deploy` in this folder. The address goes into `SERVICE` in `crates/omsi-launcher-core/src/
-company_net.rs`; a player who runs a service of their own sets `OPENOMSI_COMPANIES_SERVICE`.
+Run `node --test logic.test.mjs` here. To exercise the HTTP routes and Durable Object
+locally, run `npx wrangler@4 dev --local --port 8787`. Set
+`OPENOMSI_COMPANIES_SERVICE=http://127.0.0.1:8787` for both launcher processes on that machine.
+
+Invitations require an explicit endpoint. Local company editing works without one.
+No project account, domain or automatic deployment is assumed. An operator with an
+approved Cloudflare account can review `wrangler.toml`, choose a unique Worker name,
+and run `npx wrangler@4 deploy` from this directory. Set `OPENOMSI_COMPANIES_SERVICE`
+to the resulting HTTPS origin on both installations before starting the launcher.
+Keep the same service for owners and members. Changing it requires registering again.

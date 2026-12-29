@@ -2,7 +2,6 @@
 name = "openomsi-companies"
 main = "worker.js"
 compatibility_date = "2026-09-01"
-routes = [{ pattern = "companies.openomsi.org", custom_domain = true }]
 
 [[durable_objects.bindings]]
 name = "COMPANIES"
