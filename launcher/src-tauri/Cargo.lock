@@ -2817,6 +2817,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-complex"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2831,6 +2841,15 @@ name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "num-traits"
@@ -3076,6 +3095,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "flate2",
+ "libc",
  "log",
  "omsi-pack",
  "rayon",
@@ -3237,6 +3257,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "unicode-normalization",
+ "ureq",
  "windows",
  "zeroize",
 ]
@@ -3261,6 +3282,7 @@ name = "omsi-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "log",
  "omsi-cfg",
  "omsi-launcher-core",
@@ -3285,7 +3307,6 @@ dependencies = [
 name = "omsi-scenery"
 version = "0.1.0"
 dependencies = [
- "log",
  "omsi-cfg",
  "omsi-model",
 ]
@@ -3297,7 +3318,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "log",
  "omsi-cfg",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3335,6 +3355,7 @@ dependencies = [
  "omsi-world",
  "parking_lot 0.13.0",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]
@@ -3347,12 +3368,13 @@ dependencies = [
  "cbc",
  "clap",
  "flate2",
+ "getrandom 0.3.4",
  "libc",
  "lzma-rs",
+ "num-bigint",
  "qrcodegen",
  "serde",
  "serde_json",
- "sha1",
  "tungstenite",
  "ureq",
  "zip",
@@ -3380,13 +3402,13 @@ dependencies = [
  "log",
  "omsi-cfg",
  "omsi-transit",
+ "rayon",
 ]
 
 [[package]]
 name = "omsi-transit"
 version = "0.1.0"
 dependencies = [
- "log",
  "omsi-cfg",
 ]
 
@@ -3403,7 +3425,6 @@ dependencies = [
 name = "omsi-vehicle"
 version = "0.1.0"
 dependencies = [
- "log",
  "omsi-cfg",
  "omsi-trolley",
 ]
@@ -3463,6 +3484,14 @@ dependencies = [
  "tauri-build",
  "webview2-com",
  "windows",
+]
+
+[[package]]
+name = "openomsi-server-app"
+version = "0.1.0"
+dependencies = [
+ "tauri",
+ "tauri-build",
 ]
 
 [[package]]

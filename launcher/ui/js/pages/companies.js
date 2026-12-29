@@ -506,7 +506,7 @@ function Detail({ c }) {
           <${Field} label="Name"><${Input} value=${name} maxlength="48" onInput=${setName} onBlur=${() => name.trim() && name.trim() !== c.name ? save(c.id, { name: name.trim() }) : setName(c.name)} /></${Field}>
           <${Field} label="Colour"><input class="input company-colour" type="color" value=${c.color} onChange=${(e) => save(c.id, { color: e.currentTarget.value })} /></${Field}>
         </div>
-        <${Field} label="Description" help="Shown to the people you invite once companies can be shared.">
+        <${Field} label="Description">
           <textarea class="input" rows="3" maxlength="280" value=${description} onInput=${(e) => setDescription(e.currentTarget.value)} onBlur=${() => description.trim() !== c.description && save(c.id, { description: description.trim() })}></textarea>
         </${Field}>
       </div>
