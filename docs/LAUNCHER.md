@@ -163,7 +163,9 @@ session, as before.
     weeks ahead from the date on the Drive page, with the bus of the fleet chosen above the lines.
     The company your career runs gets a line for each contract, marked *Career contract*, round
     the clock on every day. You can change its tour, days and hours; its map and name are the
-    contract's, and it leaves when the contract is over.
+    contract's, and it leaves when the contract is over. **Drive** on a line under contract starts
+    today's career shift when that shift is on the line, so the trips count; otherwise it asks
+    before an ordinary drive, which does not.
 - **Export the company...** writes the company as a `.omsicompany` file into a folder you
   choose. **Import...** reads one back as a new company, so a company can be kept, moved to
   another computer or sent to a friend. The file is checked as it is read: a picture that is not

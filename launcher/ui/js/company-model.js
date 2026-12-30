@@ -116,3 +116,17 @@ export async function nextDeparture(rule, date, linesOn) {
   }
   return null;
 }
+
+/** How a drive on a company's line stands to the career's contracts. `null`: the career has no
+ * contract for it with this company. `resume`: the shift already begun is on this line.
+ * `start`: today's shift is. `free`: neither, so the drive does not count. */
+export function contractDrive(view, companyId, rule) {
+  const c = view?.career;
+  const key = (map, line) => `${String(map).trim().replace(/\\/g, '/').toLowerCase()}|${String(line).trim().toLowerCase()}`;
+  const here = key(rule.map, rule.line);
+  const same = (x) => !!x && key(x.map, x.line) === here;
+  if (!c || c.firm?.company !== companyId || !c.firm.contracts?.some(same)) return null;
+  if (c.active) return same(c.active.shift) ? { kind: 'resume', shift: c.active.shift } : { kind: 'free' };
+  const day = c.week?.find((d) => d.date === c.date);
+  return day && !day.done && same(day.shift) ? { kind: 'start', shift: day.shift } : { kind: 'free' };
+}

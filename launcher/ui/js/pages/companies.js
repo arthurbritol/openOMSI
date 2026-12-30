@@ -8,13 +8,14 @@ import { t, language } from '../i18n.js';
 import { call, onPhone } from '../api.js';
 import { Icon } from '../icons.js';
 import { Button, Card, Field, Input, Select, Empty, Notice, PageHead, Picture, Tag, useConfirm } from '../ui.js';
-import { busFile, busName, choose, fitDateToMap, mapName, loadCompanies, start, unpackLines, updateHof } from '../data.js';
+import { busFile, busName, choose, fitDateToMap, mapName, loadCompanies, loadDepot, start, unpackLines, updateHof } from '../data.js';
 import { dutyOf } from '../career-model.js';
+import { driveShift, loadCareer, resume } from './career.js';
 import { BusPicker } from './bus-picker.js';
 import { NameDialog } from './depot.js';
 import {
   WEEK, hasDay, toggleDay, toTime, fromTime, daysSummary, fitLogo, coverCrop, logoUrl, numberOptions, otherNumbers, newLine,
-  nextDeparture,
+  nextDeparture, contractDrive,
 } from '../company-model.js';
 
 const FLEET_MAX = 200;
@@ -44,11 +45,24 @@ async function logoOf(file) {
 }
 
 /** Starts the game on the line's next departure, with a bus of the company or, when it has
- * none installed, the bus chosen on the Drive page. */
-async function driveLine(rule, entry) {
-  if (!rule.days) return toast(t('This line runs on no day.'), 'error');
+ * none installed, the bus chosen on the Drive page. A line under a contract of the career
+ * starts today's career shift instead, when that shift is on it. */
+async function driveLine(company, rule, entry, ask) {
   const v = vehicleOf(entry?.bus || S.choice.bus || '');
   if (!v) return toast(t(S.vehicles ? 'Choose a bus' : 'Reading the buses…'), S.vehicles ? 'error' : 'info');
+  await loadCareer();
+  const duty = contractDrive(S.career, company, rule);
+  if (duty && duty.kind !== 'free') {
+    const c = S.career.career;
+    await loadDepot();
+    if (duty.kind === 'resume') return resume(c, duty.shift);
+    // (the company's own bus, or else the same model lent by the town)
+    const bus = c.firm.buses.find((b) => b.fleet_entry && b.fleet_entry === entry?.id)?.id || '';
+    if (!bus) choose({ bus: v.file });
+    return driveShift(c, duty.shift, bus);
+  }
+  if (duty && !(await ask({ title: 'This drive will not count for the contract', text: "Today's career shift is not on this line.", yes: 'Drive anyway' }))) return;
+  if (!rule.days) return toast(t('This line runs on no day.'), 'error');
   let found;
   try {
     const linesOn = async (date) => unpackLines(await call('lines', { map: rule.map, date }));
@@ -235,7 +249,7 @@ function Detail({ c }) {
       ${!c.lines.length
         ? html`<${Empty} icon="route" text="The lines the company runs, and the days and hours it runs them." />`
         : html`<div class="stack">${installed.length > 0 && html`<${Field} label="Bus"><${Select} raw value=${entry.id} options=${installed.map((f) => [f.id, [f.number, f.name || busName(f.bus)].filter(Boolean).join(' ')])} onChange=${setDriveWith} /></${Field}>`}
-          ${c.lines.map((l) => html`<${LineRow} key=${l.id} l=${l} maps=${s.maps || []} onDrive=${() => driveLine(l, entry)} onChange=${(p) => patchLine(l.id, p)} onRemove=${() => setLines(c.lines.filter((x) => x.id !== l.id))} />`)}</div>
+          ${c.lines.map((l) => html`<${LineRow} key=${l.id} l=${l} maps=${s.maps || []} onDrive=${() => driveLine(c.id, l, entry, ask)} onChange=${(p) => patchLine(l.id, p)} onRemove=${() => setLines(c.lines.filter((x) => x.id !== l.id))} />`)}</div>
           <div class="muted small" style="margin-top:10px">${c.lines.map((l) => `${l.line} (${daysSummary(l.days, names)} ${toTime(l.start)}-${toTime(l.end)})`).join(' · ')}</div>`}
     </${Card}>
     <div class="row wrap">

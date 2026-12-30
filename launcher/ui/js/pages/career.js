@@ -182,14 +182,14 @@ async function drive(shift, day, done) {
   return start(extra);
 }
 
-async function driveShift(c, shift, bus) {
+export async function driveShift(c, shift, bus) {
   if (!takeBus(c, bus)) return;
   if ((await act('go', { bus })) === undefined) return;
   if (!(await drive(shift, c.date, 0))) await act('stand_down');
 }
 
 /** Back into the game after a break: from the first trip of the shift that is still to drive. */
-async function resume(c, shift) {
+export async function resume(c, shift) {
   if (takeBus(c, c.active.bus)) await drive(shift, c.date, Math.min(c.active.trips.length, shift.leaves.length - 1));
 }
 

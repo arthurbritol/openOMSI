@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ALL_DAYS, WEEKDAYS, hasDay, toggleDay, toTime, fromTime, daysSummary, pngBytes, fitLogo, coverCrop,
-  logoUrl, numberOptions, otherNumbers, newLine, departureOf, nextDeparture,
+  logoUrl, numberOptions, otherNumbers, newLine, departureOf, nextDeparture, contractDrive,
 } from '../ui/js/company-model.js';
 
 const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -116,4 +116,19 @@ test('the search goes to the next day the line runs, two weeks at most', async (
   assert.deepEqual(asked, ['2000-01-03']);
   assert.equal(await nextDeparture(rule, '2000-01-01', async () => []), null);
   assert.equal(await nextDeparture({ ...rule, days: 0 }, '2000-01-01', async () => assert.fail()), null);
+});
+
+test('a drive on a contracted line counts only through the career\'s shift', () => {
+  const on = { map: 'Maps\\X\\global.cfg', line: '42' };
+  const other = { map: 'maps/X/global.cfg', line: '7' };
+  const view = (more) => ({ career: { date: '2000-01-03', firm: { company: 'a', contracts: [on] }, week: [{ date: '2000-01-03', done: false, shift: on }], active: null, ...more } });
+  assert.equal(contractDrive(view(), 'a', rule).kind, 'start');
+  assert.equal(contractDrive(view({ active: { shift: on } }), 'a', rule).kind, 'resume');
+  assert.equal(contractDrive(view({ active: { shift: other } }), 'a', rule).kind, 'free');
+  assert.equal(contractDrive(view({ week: [{ date: '2000-01-03', done: true, shift: on }] }), 'a', rule).kind, 'free');
+  assert.equal(contractDrive(view({ week: [{ date: '2000-01-03', done: false, shift: other }] }), 'a', rule).kind, 'free');
+  // (no contract of this company for the line: an ordinary drive)
+  assert.equal(contractDrive(view(), 'b', rule), null);
+  assert.equal(contractDrive(view(), 'a', { ...rule, line: '7' }), null);
+  assert.equal(contractDrive(null, 'a', rule), null);
 });
