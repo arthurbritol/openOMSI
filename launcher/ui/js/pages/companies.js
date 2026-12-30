@@ -7,7 +7,7 @@ import { S, useStore, set, toast } from '../store.js';
 import { t, language } from '../i18n.js';
 import { call, onPhone } from '../api.js';
 import { Icon } from '../icons.js';
-import { Button, Card, Field, Input, Select, Empty, Notice, PageHead, Picture, useConfirm } from '../ui.js';
+import { Button, Card, Field, Input, Select, Empty, Notice, PageHead, Picture, Tag, useConfirm } from '../ui.js';
 import { busFile, busName, choose, fitDateToMap, mapName, loadCompanies, start, unpackLines, updateHof } from '../data.js';
 import { dutyOf } from '../career-model.js';
 import { BusPicker } from './bus-picker.js';
@@ -154,8 +154,8 @@ function LineRow({ l, maps, onDrive, onChange, onRemove }) {
   };
   const options = [...maps.map((m) => [m.file, m.friendly || m.name]), ...(l.map && !maps.some((m) => m.file === l.map) ? [[l.map, mapName(l.map)]] : [])];
   return html`<div class="company-line-row">
-    <${Field} label="Map"><${Select} raw value=${l.map} options=${options} placeholder="Choose a map" onChange=${(map) => onChange({ map })} /></${Field}>
-    <${Field} label="Line"><${Input} value=${line} placeholder="42" onInput=${setLine} onBlur=${() => line.trim() && line.trim() !== l.line && onChange({ line: line.trim() })} /></${Field}>
+    <${Field} label="Map"><${Select} raw value=${l.map} options=${options} placeholder="Choose a map" disabled=${!!l.contract} onChange=${(map) => onChange({ map })} /></${Field}>
+    <${Field} label="Line"><${Input} value=${line} placeholder="42" disabled=${!!l.contract} onInput=${setLine} onBlur=${() => line.trim() && line.trim() !== l.line && onChange({ line: line.trim() })} /></${Field}>
     <${Field} label="Tour (empty: every tour)"><${Input} value=${tour} onInput=${setTour} onBlur=${() => tour.trim() !== l.tour && onChange({ tour: tour.trim() })} /></${Field}>
     <${Field} label="Days">
       <div class="company-days" role="group">
@@ -166,7 +166,9 @@ function LineRow({ l, maps, onDrive, onChange, onRemove }) {
     <${Field} label="Last departure"><input class="input" type="time" value=${toTime(l.end)} onChange=${(e) => { const m = fromTime(e.currentTarget.value); if (m != null) onChange({ end: m }); }} /></${Field}>
     <div class="row">
       <${Button} kind="primary" icon="play" label="Drive" disabled=${busy || !l.map} onClick=${go} />
-      <${Button} kind="danger" icon="trash" title="Remove the line" onClick=${onRemove} />
+      ${l.contract
+        ? html`<${Tag} title=${t('This line comes from a contract of your career and leaves with it.')}>${t('Career contract')}</${Tag}>`
+        : html`<${Button} kind="danger" icon="trash" title="Remove the line" onClick=${onRemove} />`}
     </div>
   </div>`;
 }

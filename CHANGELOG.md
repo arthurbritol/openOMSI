@@ -10,6 +10,8 @@ promoted to stable releases (see [docs/VERSIONING.md](docs/VERSIONING.md)); the 
 
 - **Drive a company line**: each line on the *Companies* page has a **Drive** button. It starts the
   game on the line's next departure, with a bus of the company.
+- **Career contracts are company lines**: the *Companies* page shows a line for each contract of
+  the company your career runs, and takes it away when the contract is over.
 - **Cyclists in the traffic**: on the quiet streets of a map that has no bicycles of its own, some of the
   random traffic now rides a bicycle, at the kerb and at 15 to 21 km/h. The people of the map ride them:
   they wear a helmet, pedal, steer with both hands and put a foot down when they stop. In the dark they
